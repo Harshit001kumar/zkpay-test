@@ -110,7 +110,6 @@ export default function AdminPage() {
   const [isRunningAudit, setIsRunningAudit] = useState(false);
   const [auditWindowDays, setAuditWindowDays] = useState<"7" | "30" | "all">("all");
   const [auditError, setAuditError] = useState<string | null>(null);
-  const [isRecyclingDust, setIsRecyclingDust] = useState(false);
   const [recycleDustNotice, setRecycleDustNotice] = useState<string | null>(null);
 
   // Partner Payouts & Partner Analytics State
