@@ -105,6 +105,14 @@ export default function AdminPage() {
   const [isExecutingRebalance, setIsExecutingRebalance] = useState(false);
   const [rebalanceError, setRebalanceError] = useState<string | null>(null);
 
+  // Profit & Leak Audit State
+  const [profitAudit, setProfitAudit] = useState<any | null>(null);
+  const [isRunningAudit, setIsRunningAudit] = useState(false);
+  const [auditWindowDays, setAuditWindowDays] = useState<"7" | "30" | "all">("all");
+  const [auditError, setAuditError] = useState<string | null>(null);
+  const [isRecyclingDust, setIsRecyclingDust] = useState(false);
+  const [recycleDustNotice, setRecycleDustNotice] = useState<string | null>(null);
+
   // Partner Payouts & Partner Analytics State
   const [adminPayouts, setAdminPayouts] = useState<any[]>([]);
   const [isLoadingAdminPayouts, setIsLoadingAdminPayouts] = useState(false);
@@ -660,6 +668,57 @@ export default function AdminPage() {
     }
   };
 
+  const handleRunProfitAudit = useCallback(
+    async (windowOverride?: "7" | "30" | "all") => {
+      const win = windowOverride || auditWindowDays;
+      setIsRunningAudit(true);
+      setAuditError(null);
+      try {
+        const token = await getAccessToken();
+        const res = await fetch(`/api/admin/audit?days=${win}&limit=1500`, {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        const data = await res.json();
+        if (!res.ok || !data?.success) {
+          throw new Error(data?.error || "Failed running profit audit");
+        }
+        setProfitAudit(data.audit);
+      } catch (err: any) {
+        setAuditError(err?.message || "Failed running profit audit");
+      } finally {
+        setIsRunningAudit(false);
+      }
+    },
+    [auditWindowDays, getAccessToken]
+  );
+
+  const handleRecycleProxyDust = async (chain: "polygon" | "base" | "bsc" = "polygon") => {
+    setIsRecyclingDust(true);
+    setRecycleDustNotice(null);
+    try {
+      const token = await getAccessToken();
+      const res = await fetch("/api/admin/audit", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ action: "recycle_dust", chain }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data?.success) {
+        throw new Error(data?.error || "Failed sweeping stranded gas dust");
+      }
+      setRecycleDustNotice(
+        `Recycled ${data.result.totalSweptFormatted} across ${data.result.sweptCount} proxy wallets.`
+      );
+    } catch (err: any) {
+      setRecycleDustNotice(err?.message || "Failed sweeping proxy dust");
+    } finally {
+      setIsRecyclingDust(false);
+    }
+  };
+
   useEffect(() => {
     if (!isAuthorized || activeTab !== "liquidity") return;
     const activeList = (liquidityData?.rebalances || []).filter(
@@ -1198,6 +1257,278 @@ export default function AdminPage() {
                   </span>
                 </div>
               </div>
+            </div>
+
+            {/* Live P&L Profit & Leak Audit Console */}
+            <div className="obsidian-glass rounded-2xl p-5 sm:p-6 space-y-4">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-white/10">
+                <div className="flex items-center gap-2.5">
+                  <div className="w-8 h-8 rounded-xl bg-amber-500/15 border border-amber-500/30 flex items-center justify-center text-amber-400 shrink-0">
+                    <ShieldAlert className="w-4 h-4" />
+                  </div>
+                  <div>
+                    <h3 className="text-sm font-bold text-white tracking-normal font-sans tabular-nums">
+                      True Net P&amp;L &amp; Leak Audit
+                    </h3>
+                    <p className="text-[11px] text-outline font-sans tabular-nums">
+                      Audits every swap, gas advance, pool sweep, refund, and 1Click rebalance for margin leaks
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  {(["7", "30", "all"] as const).map((w) => (
+                    <button
+                      key={w}
+                      type="button"
+                      onClick={() => {
+                        setAuditWindowDays(w);
+                        handleRunProfitAudit(w);
+                      }}
+                      className={`px-2.5 py-1.5 rounded-lg text-[11px] font-bold transition-colors ${
+                        auditWindowDays === w
+                          ? "bg-white/15 text-white border border-white/20"
+                          : "bg-white/5 text-outline hover:text-white border border-white/10"
+                      }`}
+                    >
+                      {w === "all" ? "All Time" : `${w}d`}
+                    </button>
+                  ))}
+                  <button
+                    type="button"
+                    disabled={isRunningAudit}
+                    onClick={() => handleRunProfitAudit()}
+                    className="px-3.5 py-1.5 rounded-xl bg-primary hover:brightness-110 disabled:opacity-50 text-on-primary text-xs font-bold inline-flex items-center gap-1.5 transition-colors"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${isRunningAudit ? "animate-spin" : ""}`} />
+                    <span>{isRunningAudit ? "Auditing…" : "Run P&L Audit"}</span>
+                  </button>
+                  {profitAudit && (
+                    <button
+                      type="button"
+                      onClick={() => copyToClipboard(JSON.stringify(profitAudit, null, 2), "audit-json")}
+                      className="px-3 py-1.5 rounded-xl bg-white/10 hover:bg-white/15 border border-white/15 text-xs font-bold text-white inline-flex items-center gap-1.5 transition-colors"
+                    >
+                      {copiedKey === "audit-json" ? (
+                        <Check className="w-3.5 h-3.5 text-success" />
+                      ) : (
+                        <Copy className="w-3.5 h-3.5" />
+                      )}
+                      <span>{copiedKey === "audit-json" ? "Copied JSON" : "Copy JSON"}</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={isRecyclingDust}
+                    onClick={() => handleRecycleProxyDust("polygon")}
+                    className="px-3 py-1.5 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-[11px] font-bold text-outline hover:text-white inline-flex items-center gap-1.5 transition-colors"
+                  >
+                    <Fuel className="w-3.5 h-3.5" />
+                    <span>{isRecyclingDust ? "Sweeping…" : "Recycle POL Dust"}</span>
+                  </button>
+                </div>
+              </div>
+
+              {auditError && (
+                <div className="p-3 rounded-xl bg-error/10 border border-error/25 text-xs text-error">
+                  {auditError}
+                </div>
+              )}
+
+              {recycleDustNotice && (
+                <div className="p-3 rounded-xl bg-primary/10 border border-primary/25 text-xs text-white">
+                  {recycleDustNotice}
+                </div>
+              )}
+
+              {!profitAudit ? (
+                <p className="text-xs text-outline font-sans tabular-nums">
+                  Click <strong className="text-white">Run P&amp;L Audit</strong> to scan up to 1,500 live orders and compute exact net profit after relayer gas, refunds, partner shares, and 1Click rebalance slippage.
+                </p>
+              ) : (
+                <div className="space-y-4 text-xs font-sans tabular-nums">
+                  <div className="grid grid-cols-2 lg:grid-cols-5 gap-2.5">
+                    <div
+                      className={`p-3.5 rounded-xl border space-y-0.5 ${
+                        profitAudit.bottomLine.isProfitable
+                          ? "bg-success/10 border-success/30"
+                          : "bg-error/10 border-error/30"
+                      }`}
+                    >
+                      <span className="text-[10px] font-bold uppercase text-outline block">
+                        True Net Profit
+                      </span>
+                      <div
+                        className={`text-xl font-black ${
+                          profitAudit.bottomLine.isProfitable ? "text-success" : "text-error"
+                        }`}
+                      >
+                        ${profitAudit.bottomLine.trueNetOperatingProfitUsd.toFixed(4)}
+                      </div>
+                      <span className="text-[10px] text-outline block">
+                        After all gas &amp; rebalances
+                      </span>
+                    </div>
+
+                    <div className="p-3.5 rounded-xl bg-white/[0.03] border border-white/10 space-y-0.5">
+                      <span className="text-[10px] font-bold uppercase text-outline block">
+                        ZkPay Gross Fees
+                      </span>
+                      <div className="text-lg font-bold text-white">
+                        ${profitAudit.bottomLine.zkpayGrossRevenueUsd.toFixed(4)}
+                      </div>
+                      <span className="text-[10px] text-outline block">
+                        Partner owed: ${profitAudit.bottomLine.partnerShareOwedUsd.toFixed(4)}
+                      </span>
+                    </div>
+
+                    <div className="p-3.5 rounded-xl bg-white/[0.03] border border-white/10 space-y-0.5">
+                      <span className="text-[10px] font-bold uppercase text-outline block">
+                        Swap + Refund Gas
+                      </span>
+                      <div className="text-lg font-bold text-amber-400">
+                        -$
+                        {(
+                          profitAudit.bottomLine.estimatedSwapGasUsd +
+                          profitAudit.bottomLine.unsettledAndRefundGasLossUsd
+                        ).toFixed(4)}
+                      </div>
+                      <span className="text-[10px] text-outline block">
+                        Unsettled burn: ${profitAudit.bottomLine.unsettledAndRefundGasLossUsd.toFixed(4)}
+                      </span>
+                    </div>
+
+                    <div className="p-3.5 rounded-xl bg-white/[0.03] border border-white/10 space-y-0.5">
+                      <span className="text-[10px] font-bold uppercase text-outline block">
+                        Rebalance Slippage
+                      </span>
+                      <div className="text-lg font-bold text-amber-400">
+                        -${profitAudit.bottomLine.rebalanceSlippageCostUsd.toFixed(4)}
+                      </div>
+                      <span className="text-[10px] text-outline block">
+                        {profitAudit.leaks.rebalanceLosses.length} settled rebalances
+                      </span>
+                    </div>
+
+                    <div className="p-3.5 rounded-xl bg-white/[0.03] border border-white/10 space-y-0.5">
+                      <span className="text-[10px] font-bold uppercase text-outline block">
+                        0%-Fee Direct Volume
+                      </span>
+                      <div className="text-lg font-bold text-white">
+                        ${profitAudit.byRoute.directZeroFee.volumeUsd.toFixed(2)}
+                      </div>
+                      <span className="text-[10px] text-outline block">
+                        {profitAudit.byRoute.directZeroFee.settledCount} direct swaps ($0 fee)
+                      </span>
+                    </div>
+                  </div>
+
+                  {/* Route Comparison + Leak Counts */}
+                  <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+                    <div className="p-3 rounded-xl bg-white/[0.02] border border-white/10">
+                      <span className="text-[10px] font-bold text-outline uppercase block">
+                        Internal Liquidity Pool
+                      </span>
+                      <p className="text-sm font-bold text-white mt-0.5">
+                        Net ${profitAudit.byRoute.internalPool.netAfterGasUsd.toFixed(4)} ·{" "}
+                        {profitAudit.byRoute.internalPool.settledCount} settled
+                      </p>
+                      <p className="text-[11px] text-outline">
+                        Vol ${profitAudit.byRoute.internalPool.volumeUsd.toFixed(2)} · Gas -$
+                        {profitAudit.byRoute.internalPool.estGasUsd.toFixed(4)}
+                      </p>
+                    </div>
+
+                    <div className="p-3 rounded-xl bg-white/[0.02] border border-white/10">
+                      <span className="text-[10px] font-bold text-outline uppercase block">
+                        1Click Solver Proxy
+                      </span>
+                      <p className="text-sm font-bold text-white mt-0.5">
+                        Net ${profitAudit.byRoute.solverProxy.netAfterGasUsd.toFixed(4)} ·{" "}
+                        {profitAudit.byRoute.solverProxy.settledCount} settled
+                      </p>
+                      <p className="text-[11px] text-outline">
+                        Vol ${profitAudit.byRoute.solverProxy.volumeUsd.toFixed(2)} · Gas -$
+                        {profitAudit.byRoute.solverProxy.estGasUsd.toFixed(4)}
+                      </p>
+                    </div>
+
+                    <div className="p-3 rounded-xl bg-white/[0.02] border border-white/10">
+                      <span className="text-[10px] font-bold text-outline uppercase block">
+                        Detected Leak Flags
+                      </span>
+                      <p className="text-sm font-bold text-white mt-0.5">
+                        {profitAudit.leaks.negativeMarginCount} losing ·{" "}
+                        {profitAudit.leaks.uncollectedFeeCount} uncollected fee
+                      </p>
+                      <p className="text-[11px] text-outline">
+                        {profitAudit.leaks.pendingPoolSweepsCount} unswept pool ·{" "}
+                        {profitAudit.leaks.refundGasDrainCount} gas-burned refunds
+                      </p>
+                    </div>
+                  </div>
+
+                  {/* Flagged Anomalies List */}
+                  {(profitAudit.leaks.negativeMarginSwaps.length > 0 ||
+                    profitAudit.leaks.pendingPoolSweeps.length > 0 ||
+                    profitAudit.leaks.uncollectedFeeSwaps.length > 0) && (
+                    <div className="rounded-xl border border-white/10 overflow-hidden">
+                      <div className="px-3.5 py-2 bg-white/5 border-b border-white/10 text-[11px] font-bold text-white">
+                        Flagged Transactions Requiring Attention
+                      </div>
+                      <div className="divide-y divide-white/5 max-h-64 overflow-y-auto">
+                        {[
+                          ...profitAudit.leaks.pendingPoolSweeps,
+                          ...profitAudit.leaks.negativeMarginSwaps,
+                          ...profitAudit.leaks.uncollectedFeeSwaps,
+                        ]
+                          .slice(0, 20)
+                          .map((item: any, idx: number) => (
+                            <div
+                              key={`${item.swapId}-${idx}`}
+                              className="px-3.5 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-1.5"
+                            >
+                              <div className="min-w-0">
+                                <div className="flex items-center gap-2">
+                                  <span className="font-bold text-white">{item.pair}</span>
+                                  <span className="text-[10px] px-1.5 py-0.5 rounded bg-white/10 text-outline">
+                                    {item.mode === "INTERNAL_POOL" ? "POOL" : "SOLVER"}
+                                  </span>
+                                  <span className="text-[10px] text-outline">
+                                    ${item.amountUsd.toFixed(2)}
+                                  </span>
+                                </div>
+                                <p className="text-[11px] text-amber-400/90 truncate">
+                                  {item.reason}
+                                </p>
+                              </div>
+                              <div className="flex items-center gap-2 shrink-0">
+                                <span
+                                  className={`font-bold ${
+                                    item.netAfterGasUsd < 0 ? "text-error" : "text-outline"
+                                  }`}
+                                >
+                                  {item.netAfterGasUsd >= 0 ? "+" : ""}$
+                                  {item.netAfterGasUsd.toFixed(4)}
+                                </span>
+                                {item.explorerUrl && (
+                                  <a
+                                    href={item.explorerUrl}
+                                    target="_blank"
+                                    rel="noreferrer"
+                                    className="text-primary hover:text-white"
+                                  >
+                                    <ExternalLink className="w-3.5 h-3.5" />
+                                  </a>
+                                )}
+                              </div>
+                            </div>
+                          ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
 
             {/* Protocol Fee Model & Rules Telemetry */}

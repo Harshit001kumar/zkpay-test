@@ -263,7 +263,7 @@ async function executeBundledGaslessUsdcTransfers(params: {
   outputs: GaslessTransferOutput[];
   chainKey: string;
   publicClient: any;
-}): Promise<string> {
+}): Promise<{ txHash: string; feeConfirmed: boolean }> {
   const { proxyAccount, tokenAddress, outputs, chainKey, publicClient } = params;
   const validOutputs = outputs.filter((o) => o.value > 0n);
 
@@ -273,7 +273,7 @@ async function executeBundledGaslessUsdcTransfers(params: {
 
   // If only 1 output, call transferWithAuthorization directly
   if (validOutputs.length === 1) {
-    return executeGaslessUsdcTransfer({
+    const txHash = await executeGaslessUsdcTransfer({
       proxyAccount,
       tokenAddress,
       to: validOutputs[0].to,
@@ -281,6 +281,7 @@ async function executeBundledGaslessUsdcTransfers(params: {
       chainKey,
       publicClient,
     });
+    return { txHash, feeConfirmed: false };
   }
 
   // Multiple outputs: build EIP-3009 signatures for each recipient
@@ -354,38 +355,46 @@ async function executeBundledGaslessUsdcTransfers(params: {
       args: [calls],
     });
     console.log(`[ProxyForwarder] ✓ Atomic Multicall3 bundled ${calls.length} USDC transfers in 1 tx: ${txHash}`);
-    return txHash;
+    return { txHash, feeConfirmed: validOutputs.length > 1 };
   } catch (err: any) {
     console.warn("[ProxyForwarder] Multicall3 bundle failed, falling back to sequential transfers:", err?.message || err);
     let solverHash = "";
+    let allConfirmed = true;
     for (let i = 0; i < validOutputs.length; i++) {
       const out = validOutputs[i];
-      const txHash = await executeGaslessUsdcTransfer({
-        proxyAccount,
-        tokenAddress,
-        to: out.to,
-        value: out.value,
-        chainKey,
-        publicClient,
-      });
-      const rcpt = await publicClient
-        .waitForTransactionReceipt({ hash: txHash as `0x${string}`, timeout: 45_000 })
-        .catch(() => null);
-      if (!rcpt || rcpt.status !== "success") {
-        if (i === 0) {
-          throw new Error(
-            rcpt
-              ? `Sequential gasless solver transfer ${txHash} reverted on-chain.`
-              : `Sequential gasless solver transfer ${txHash} confirmation timed out.`
-          );
+      try {
+        const txHash = await executeGaslessUsdcTransfer({
+          proxyAccount,
+          tokenAddress,
+          to: out.to,
+          value: out.value,
+          chainKey,
+          publicClient,
+        });
+        const rcpt = await publicClient
+          .waitForTransactionReceipt({ hash: txHash as `0x${string}`, timeout: 45_000 })
+          .catch(() => null);
+        if (!rcpt || rcpt.status !== "success") {
+          if (i === 0) {
+            throw new Error(
+              rcpt
+                ? `Sequential gasless solver transfer ${txHash} reverted on-chain.`
+                : `Sequential gasless solver transfer ${txHash} confirmation timed out.`
+            );
+          }
+          allConfirmed = false;
+          console.warn(`[ProxyForwarder] Sequential gasless fee transfer ${txHash} unconfirmed or reverted.`);
         }
-        console.warn(`[ProxyForwarder] Sequential gasless fee transfer ${txHash} unconfirmed or reverted.`);
-      }
-      if (i === 0) {
-        solverHash = txHash;
+        if (i === 0) {
+          solverHash = txHash;
+        }
+      } catch (seqErr: any) {
+        if (i === 0) throw seqErr;
+        allConfirmed = false;
+        console.warn(`[ProxyForwarder] Sequential gasless fee transfer broadcast failed:`, seqErr?.message || seqErr);
       }
     }
-    return solverHash;
+    return { txHash: solverHash, feeConfirmed: validOutputs.length > 1 && allConfirmed };
   }
 }
 
@@ -1251,6 +1260,12 @@ async function checkEvmDeposit(order: ProxySwapOrder): Promise<ProxySwapOrder> {
                 });
               }
             }
+            await sweepProxyNativeDustToRelayer(
+              chainKey,
+              publicClient,
+              walletClient,
+              proxyAccount
+            ).catch(() => {});
           } catch (reconcileErr) {
             console.warn(`[ProxyForwarder] Reconcile fee sweep warning for ${order.swapId}:`, reconcileErr);
           }
@@ -1360,19 +1375,24 @@ async function checkEvmDeposit(order: ProxySwapOrder): Promise<ProxySwapOrder> {
       outputs.push({ to: solverAddress, value: netTokenUnits });
 
       // 2. 100% of fees to Treasury
-      if (totalFeeUnits > 0n && treasuryAddress.toLowerCase() !== solverAddress.toLowerCase()) {
+      const hasSeparateFeeOutput =
+        totalFeeUnits > 0n && treasuryAddress.toLowerCase() !== solverAddress.toLowerCase();
+      if (hasSeparateFeeOutput) {
         outputs.push({ to: treasuryAddress, value: totalFeeUnits });
       }
 
       let bundleTxHash = "";
+      let gaslessFeeConfirmed = !hasSeparateFeeOutput;
       try {
-        bundleTxHash = await executeBundledGaslessUsdcTransfers({
+        const bundleRes = await executeBundledGaslessUsdcTransfers({
           proxyAccount,
           tokenAddress,
           outputs,
           chainKey,
           publicClient,
         });
+        bundleTxHash = bundleRes.txHash;
+        gaslessFeeConfirmed = hasSeparateFeeOutput ? bundleRes.feeConfirmed : false;
       } catch (gaslessErr: any) {
         console.error(`[ProxyForwarder] Gasless USDC transfer failed for order ${order.swapId}:`, gaslessErr?.message || gaslessErr);
         const revertedOrder = await updateProxySwapOrder(order.swapId, {
@@ -1430,17 +1450,32 @@ async function checkEvmDeposit(order: ProxySwapOrder): Promise<ProxySwapOrder> {
 
       console.log(`[ProxyForwarder] ✓ Bundled gasless USDC transfer confirmed: ${bundleTxHash}`);
 
+      if (hasSeparateFeeOutput && !gaslessFeeConfirmed) {
+        console.warn(
+          `[ProxyForwarder] Solver paid (${bundleTxHash}) for ${order.swapId}, but sequential fee transfer did not confirm; queuing fee reconciliation.`
+        );
+        const pendingFeeOrder = await updateProxySwapOrder(order.swapId, {
+          status: "PENDING_DEPOSIT",
+          forwardTxHash: bundleTxHash,
+          forwardBroadcastAt: gaslessBroadcastTs,
+          feeConfirmedOnChain: false,
+          lastAttemptAt: Date.now(),
+          error: "Solver funded; remaining USDC fee queued for automatic sweep.",
+        }).catch(() => null);
+        return pendingFeeOrder || order;
+      }
+
       const updated = await updateProxySwapOrder(order.swapId, {
         status: "FORWARDED",
         totalAmountIn: tokenBalance.toString(),
         netSwapAmount: netTokenUnits.toString(),
-        feeAmount: totalFeeUnits.toString(),
-        fixedFeeAmount: fixedFeeUnits.toString(),
-        zkpayFeeAmount: zkpayFeeUnits.toString(),
-        partnerFeeAmount: partnerFeeUnits.toString(),
+        feeAmount: (gaslessFeeConfirmed ? totalFeeUnits : 0n).toString(),
+        fixedFeeAmount: (gaslessFeeConfirmed ? fixedFeeUnits : 0n).toString(),
+        zkpayFeeAmount: (gaslessFeeConfirmed ? zkpayFeeUnits : 0n).toString(),
+        partnerFeeAmount: (gaslessFeeConfirmed ? partnerFeeUnits : 0n).toString(),
         depositTxHash: bundleTxHash,
-        feeTxHash: totalFeeUnits > 0n ? bundleTxHash : undefined,
-        feeConfirmedOnChain: totalFeeUnits > 0n,
+        feeTxHash: gaslessFeeConfirmed ? bundleTxHash : undefined,
+        feeConfirmedOnChain: gaslessFeeConfirmed,
         forwardTxHash: bundleTxHash,
         lastAttemptAt: Date.now(),
         error: undefined,
@@ -1461,7 +1496,7 @@ async function checkEvmDeposit(order: ProxySwapOrder): Promise<ProxySwapOrder> {
     const transfersCount = 2n;
     const calculatedGasNeeded = (maxFee * 95000n * transfersCount * 15n) / 10n;
     const minNeededFloor = chainKey === "polygon"
-      ? parseUnits("0.035", 18)
+      ? parseUnits("0.01", 18)
       : (chainKey === "bsc" ? 0n : 35_000_000_000_000n);
     const gasNeeded = calculatedGasNeeded > minNeededFloor ? calculatedGasNeeded : minNeededFloor;
 
@@ -1661,32 +1696,7 @@ async function checkEvmDeposit(order: ProxySwapOrder): Promise<ProxySwapOrder> {
     }
 
     // 4. Sweep leftover native gas dust back to relayer
-    try {
-      const leftoverNative = await publicClient.getBalance({ address: proxyAddress });
-      const dustGasPrice = await publicClient.getGasPrice();
-      const sweepGas = 21000n;
-      const minGasFloor = chainKey === "polygon" ? 30_000_000_000n : 0n;
-      const calculatedGasPrice = (dustGasPrice * 115n) / 100n;
-      const effectiveGasPrice = calculatedGasPrice > minGasFloor ? calculatedGasPrice : minGasFloor;
-      const txGasCost = sweepGas * effectiveGasPrice;
-
-      if (leftoverNative > (txGasCost * 12n) / 10n) {
-        const relayerAddr = getRelayerWalletClientForChain(chainKey).account.address;
-        const valueToSend = leftoverNative - txGasCost;
-        const dustTx = await walletClient.sendTransaction({
-          account: proxyAccount,
-          to: relayerAddr,
-          value: valueToSend,
-          gas: sweepGas,
-          gasPrice: effectiveGasPrice,
-          type: "legacy",
-        });
-        await publicClient.waitForTransactionReceipt({ hash: dustTx as `0x${string}` }).catch(() => {});
-        console.log(`[ProxyForwarder] ✓ Swept ${formatUnits(valueToSend, 18)} ${nativeSym} dust back to relayer: ${dustTx}`);
-      }
-    } catch (dustErr) {
-      console.warn("[ProxyForwarder] Native dust sweep warning (non-fatal):", dustErr);
-    }
+    await sweepProxyNativeDustToRelayer(chainKey, publicClient, walletClient, proxyAccount);
 
     const updated = await updateProxySwapOrder(order.swapId, {
       status: "FORWARDED",
@@ -2033,7 +2043,9 @@ async function checkSolanaDeposit(order: ProxySwapOrder): Promise<ProxySwapOrder
     let effectiveZkpayFee = 0n;
     const effectivePartnerFee = 0n;
     const liveFeeDest = await resolveLiveFeeDestination(order);
-    const solTreasury = liveFeeDest.address || order.treasuryAddress || getTreasuryAddressForChain("sol");
+    let solTreasury = liveFeeDest.address || order.treasuryAddress || getTreasuryAddressForChain("sol");
+    let effectiveFeeDestMode = liveFeeDest.mode;
+    let effectivePoolAssetKey = liveFeeDest.poolAssetKey;
 
     if (
       solTreasury &&
@@ -2045,18 +2057,44 @@ async function checkSolanaDeposit(order: ProxySwapOrder): Promise<ProxySwapOrder
       if (totalFeeLamports >= SOLANA_RENT_EXEMPT_MIN) {
         effectiveZkpayFee = totalFeeLamports;
       } else {
-        try {
-          const treasuryBalRes = await fetchSolanaRpc("getBalance", [solTreasury.trim()]);
-          const treasuryBal = BigInt(treasuryBalRes?.value || 0);
-          if (treasuryBal >= SOLANA_RENT_EXEMPT_MIN) {
+        const checkRentExempt = async (addr: string): Promise<boolean | null> => {
+          for (let attempt = 0; attempt < 2; attempt++) {
+            try {
+              const res = await fetchSolanaRpc("getBalance", [
+                addr.trim(),
+                { commitment: "confirmed" },
+              ]);
+              return BigInt(res?.value || 0) >= SOLANA_RENT_EXEMPT_MIN;
+            } catch {}
+          }
+          return null;
+        };
+
+        const primaryOk = await checkRentExempt(solTreasury);
+        if (primaryOk === true) {
+          effectiveZkpayFee = totalFeeLamports;
+        } else {
+          // If POOL hot wallet ran below rent-exempt minimum, fall back to Cold SOL Treasury so fees are never lost
+          const coldSol = getTreasuryAddressForChain("sol");
+          if (
+            coldSol &&
+            isSolanaAddr(coldSol) &&
+            coldSol.trim() !== solTreasury.trim() &&
+            coldSol.trim() !== order.proxyDepositAddress.trim() &&
+            coldSol.trim() !== order.solverDepositAddress.trim() &&
+            (await checkRentExempt(coldSol)) === true
+          ) {
+            solTreasury = coldSol.trim();
+            effectiveFeeDestMode = "TREASURY";
+            effectivePoolAssetKey = null;
             effectiveZkpayFee = totalFeeLamports;
           } else {
             feeNotes.push(
-              `Treasury fee (${totalFeeLamports} lamports) rolled into solver transfer (below rent threshold)`
+              `Treasury fee (${totalFeeLamports} lamports) rolled into solver transfer (${
+                primaryOk === null ? "RPC check failed" : "below rent threshold"
+              })`
             );
           }
-        } catch {
-          feeNotes.push(`Treasury fee (${totalFeeLamports} lamports) rolled into solver transfer (RPC check failed)`);
         }
       }
     }
@@ -2134,7 +2172,7 @@ async function checkSolanaDeposit(order: ProxySwapOrder): Promise<ProxySwapOrder
       zkpayFeeAmount: (effectiveZkpayFee > 0n ? zkpayFeeLamports : 0n).toString(),
       partnerFeeAmount: (effectiveZkpayFee > 0n ? partnerFeeLamports : 0n).toString(),
       treasuryAddress: solTreasury,
-      feeDestination: liveFeeDest.mode,
+      feeDestination: effectiveFeeDestMode,
       depositTxHash: txHash,
       feeTxHash: (effectiveZkpayFee > 0n || effectivePartnerFee > 0n) ? txHash : undefined,
       feeConfirmedOnChain: effectiveZkpayFee > 0n,
@@ -2146,8 +2184,8 @@ async function checkSolanaDeposit(order: ProxySwapOrder): Promise<ProxySwapOrder
 
     if (effectiveZkpayFee > 0n) {
       await recordSolverFeeInPool({
-        poolAssetKey: liveFeeDest.poolAssetKey,
-        mode: liveFeeDest.mode,
+        poolAssetKey: effectivePoolAssetKey,
+        mode: effectiveFeeDestMode,
         toAddress: solTreasury,
         amountAtomic: effectiveZkpayFee,
         txHash,
@@ -3323,7 +3361,7 @@ export async function recoverProxyDeposit(
         .catch(() => (normChain === "bsc" ? BSC_FALLBACK_GAS_PRICE : 40_000_000_000n));
       const gasPrice = normChain === "bsc" && rawGasPrice < BSC_MIN_GAS_PRICE ? BSC_MIN_GAS_PRICE : rawGasPrice;
       const minNeededFloor =
-        normChain === "polygon" ? parseUnits("0.02", 18) : normChain === "bsc" ? 0n : 30_000_000_000_000n;
+        normChain === "polygon" ? parseUnits("0.006", 18) : normChain === "bsc" ? 0n : 30_000_000_000_000n;
       const gasNeeded = (gasPrice * 95_000n * 15n) / 10n;
       const targetGas = gasNeeded > minNeededFloor ? gasNeeded : minNeededFloor;
 
@@ -3454,6 +3492,7 @@ export async function recoverProxyDeposit(
       try {
         console.log(`[Recover] Attempting gasless EIP-3009 USDC transfer on ${normChain}...`);
         let txHash = "";
+        let gaslessTreasuryConfirmed = false;
         const bundledTreasuryUnits =
           action === "forward"
             ? totalFeeUnits
@@ -3465,17 +3504,21 @@ export async function recoverProxyDeposit(
           const outputs: GaslessTransferOutput[] = [
             { to: cleanDestination, value: netSolverUnits },
           ];
-          if (treasuryAddress.toLowerCase() !== cleanDestination.toLowerCase()) {
+          const hasSeparateTreasury =
+            treasuryAddress.toLowerCase() !== cleanDestination.toLowerCase();
+          if (hasSeparateTreasury) {
             outputs.push({ to: treasuryAddress, value: bundledTreasuryUnits });
           }
 
-          txHash = await executeBundledGaslessUsdcTransfers({
+          const bundleRes = await executeBundledGaslessUsdcTransfers({
             proxyAccount,
             tokenAddress,
             outputs,
             chainKey: normChain,
             publicClient,
           });
+          txHash = bundleRes.txHash;
+          gaslessTreasuryConfirmed = hasSeparateTreasury ? bundleRes.feeConfirmed : false;
           console.log(`[Recover] ✓ Atomic gasless Multicall3 bundled recipient + ZkPay Treasury in 1 tx: ${txHash}`);
         } else {
           txHash = await executeGaslessUsdcTransfer({
@@ -3528,14 +3571,14 @@ export async function recoverProxyDeposit(
             : {
                 forwardTxHash: txHash,
                 forwardBroadcastAt: Date.now(),
-                feeTxHash: totalFeeUnits > 0n ? txHash : undefined,
-                feeConfirmedOnChain: totalFeeUnits > 0n,
+                feeTxHash: gaslessTreasuryConfirmed ? txHash : undefined,
+                feeConfirmedOnChain: gaslessTreasuryConfirmed,
                 totalAmountIn: tokenBalance.toString(),
                 netSwapAmount: netSolverUnits.toString(),
-                feeAmount: totalFeeUnits.toString(),
-                fixedFeeAmount: fixedFeeUnits.toString(),
-                zkpayFeeAmount: totalFeeUnits > 0n ? zkpayFeeUnits.toString() : "0",
-                partnerFeeAmount: totalFeeUnits > 0n ? partnerFeeUnits.toString() : "0",
+                feeAmount: (gaslessTreasuryConfirmed ? totalFeeUnits : 0n).toString(),
+                fixedFeeAmount: (gaslessTreasuryConfirmed ? fixedFeeUnits : 0n).toString(),
+                zkpayFeeAmount: gaslessTreasuryConfirmed ? zkpayFeeUnits.toString() : "0",
+                partnerFeeAmount: gaslessTreasuryConfirmed ? partnerFeeUnits.toString() : "0",
               }),
         });
 
@@ -3567,7 +3610,7 @@ export async function recoverProxyDeposit(
         : 1n;
     const calculatedGas = (maxFee * 95000n * transfersCount * 15n) / 10n;
     const minNeededFloor = normChain === "polygon" 
-      ? parseUnits("0.035", 18) 
+      ? parseUnits("0.01", 18) 
       : (normChain === "bsc" ? 0n /* Dynamic: no fixed BNB floor */ : 35_000_000_000_000n);
     const gasNeeded = calculatedGas > minNeededFloor ? calculatedGas : minNeededFloor;
 
@@ -3845,33 +3888,7 @@ export async function recoverProxyDeposit(
     }
 
     // 3. Sweep leftover native gas dust back to relayer (exact 21,000 gas legacy transfer leaving 0 dust)
-    try {
-      const nativeSym = normChain === "polygon" ? "POL" : normChain === "bsc" ? "BNB" : "ETH";
-      const leftoverNative = await publicClient.getBalance({ address: proxyAccount.address });
-      const gasPrice = await publicClient.getGasPrice();
-      const sweepGas = 21000n;
-      const minGasFloor = normChain === "polygon" ? 30_000_000_000n : 0n;
-      const calculatedGasPrice = (gasPrice * 115n) / 100n;
-      const effectiveGasPrice = calculatedGasPrice > minGasFloor ? calculatedGasPrice : minGasFloor;
-      const txGasCost = sweepGas * effectiveGasPrice;
-
-      if (leftoverNative > (txGasCost * 12n) / 10n) {
-        const relayerAddr = getRelayerWalletClientForChain(normChain).account.address;
-        const valueToSend = leftoverNative - txGasCost;
-        const dustTx = await walletClient.sendTransaction({
-          account: proxyAccount,
-          to: relayerAddr,
-          value: valueToSend,
-          gas: sweepGas,
-          gasPrice: effectiveGasPrice,
-          type: "legacy",
-        });
-        await publicClient.waitForTransactionReceipt({ hash: dustTx as `0x${string}` }).catch(() => {});
-        console.log(`[Recover] ✓ Swept ${formatUnits(valueToSend, 18)} ${nativeSym} dust back to relayer: ${dustTx}`);
-      }
-    } catch (dustErr) {
-      console.warn("[Recover] Native dust sweep warning (non-fatal):", dustErr);
-    }
+    await sweepProxyNativeDustToRelayer(normChain, publicClient, walletClient, proxyAccount);
 
     const updated = await updateProxySwapOrder(order.swapId, {
       status: action === "refund" ? "REFUNDED" : action === "custom" ? "RECOVERED" : "FORWARDED",
@@ -4395,6 +4412,18 @@ export async function runProxySweeperTick(): Promise<{ checked: number; processe
             const hasFundsState = await checkProxyDepositFundsTriState(order);
             if (hasFundsState === false) {
               if (order.status === "PENDING_DEPOSIT" || order.status === "DETECTED") {
+                if ((order.relayerGasAdvanceCount || 0) > 0 && order.encryptedPrivateKey) {
+                  const expChain = normalizeChain(order.chain) || order.chain.toLowerCase();
+                  if (expChain === "polygon" || expChain === "base" || expChain === "bsc" || expChain === "arb") {
+                    try {
+                      const rawK = getDecryptedProxyPrivateKey(order);
+                      const pAcc = privateKeyToAccount(rawK);
+                      const pCli = getPublicClientForChain(expChain);
+                      const wCli = getWalletClientForChain(expChain, pAcc);
+                      await sweepProxyNativeDustToRelayer(expChain, pCli, wCli, pAcc);
+                    } catch {}
+                  }
+                }
                 await updateProxySwapOrder(order.swapId, { status: "EXPIRED" });
                 if (order.paylinkId) {
                   import("./paylinkStore")
@@ -4627,7 +4656,12 @@ export async function sweepAllProxyDustToRelayer(
 
   const gasPrice = await publicClient.getGasPrice();
   const sweepGas = 21000n;
-  const minGasFloor = normChain === "polygon" ? 30_000_000_000n : 0n;
+  const minGasFloor =
+    normChain === "polygon"
+      ? 30_000_000_000n
+      : normChain === "bsc"
+      ? BSC_MIN_GAS_PRICE
+      : 0n;
   const calculatedGasPrice = (gasPrice * 115n) / 100n;
   const effectiveGasPrice = calculatedGasPrice > minGasFloor ? calculatedGasPrice : minGasFloor;
   const txGasCost = sweepGas * effectiveGasPrice;
