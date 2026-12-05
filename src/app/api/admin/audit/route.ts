@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { verifyAdminRequest, recordAdminAudit } from "@/lib/server/adminAuth";
-import { enforceRateLimit } from "@/lib/server/rateLimit";
+import { enforceRateLimit, getClientIp } from "@/lib/server/rateLimit";
 import { runProfitAudit } from "@/lib/server/profitAudit";
 import { sweepAllProxyDustToRelayer } from "@/lib/server/proxyForwarder";
 
@@ -63,9 +63,13 @@ export async function POST(req: Request) {
         : "polygon";
       const res = await sweepAllProxyDustToRelayer(chain, 100);
       await recordAdminAudit({
+        adminUserId: auth.userId,
+        adminWallet: auth.walletAddress,
+        clientIp: getClientIp(req),
         action: "RECYCLE_PROXY_GAS_DUST",
-        actor: auth.walletAddress || auth.userId || "admin",
-        details: { chain, sweptCount: res.sweptCount, totalSwept: res.totalSweptFormatted },
+        target: chain,
+        amount: `${res.totalSweptFormatted} (${res.sweptCount} wallets)`,
+        status: "SUCCESS",
       }).catch(() => {});
       return NextResponse.json(
         { success: true, result: res },

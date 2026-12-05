@@ -2,7 +2,7 @@ import { formatUnits } from "viem";
 import { normalizeChain, SWAP_ALLOWED_TOKENS } from "@/lib/constants";
 import { getMongoDb } from "./mongodb";
 import { getRecentProxyOrders, type ProxySwapOrder } from "./proxySwapStore";
-import { getRecentDirectSwaps, type DirectSwapOrder } from "./directSwapStore";
+import type { DirectSwapOrder } from "./directSwapStore";
 import { getRecentRebalances, type LiquidityRebalanceRecord } from "./liquidityRebalance";
 import { getLiquidityBalances } from "./liquidityWallets";
 import { getLiveTokenPriceUsd } from "./priceService";
@@ -240,7 +240,7 @@ export async function runProfitAudit(options?: { days?: number; limit?: number }
     }
   } else {
     proxyOrders = (await getRecentProxyOrders(limit)).filter((o) => o.createdAt >= cutoffMs);
-    directOrders = (await getRecentDirectSwaps(limit)).filter((o) => o.createdAt >= cutoffMs);
+    directOrders = [];
     rebalances = (await getRecentRebalances(100)).filter((r) => r.createdAt >= cutoffMs);
   }
 
