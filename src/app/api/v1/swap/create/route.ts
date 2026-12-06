@@ -56,10 +56,10 @@ export async function POST(req: Request) {
       slippageBps,
     } = body;
 
-    const sourceAsset = (originAsset && typeof originAsset === "string" && originAsset.startsWith("nep"))
+    const sourceAsset = (originAsset && typeof originAsset === "string" && (originAsset.startsWith("zkp:") || originAsset.startsWith("nep")))
       ? originAsset
       : (fromAsset || originAsset);
-    const targetAsset = (destinationAsset && typeof destinationAsset === "string" && destinationAsset.startsWith("nep"))
+    const targetAsset = (destinationAsset && typeof destinationAsset === "string" && (destinationAsset.startsWith("zkp:") || destinationAsset.startsWith("nep")))
       ? destinationAsset
       : (toAsset || destinationAsset);
     const resolvedChain = originChain || fromChain || chain || srcChain || body.origin_chain || undefined;

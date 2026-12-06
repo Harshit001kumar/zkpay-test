@@ -153,7 +153,7 @@ export default function PrivacyPolicyPage() {
             </p>
             <ul className="list-disc list-inside space-y-2 text-xs md:text-sm text-on-surface-variant pl-2">
               <li>
-                <strong className="text-on-surface">NEAR Intents 1Click Solver Network:</strong> Decentralized cross-chain settlement network matching user swaps against competing professional solvers.
+                <strong className="text-on-surface">ZkPay Cross-Chain Settlement Network:</strong> Decentralized cross-chain liquidity network matching user swaps against competing professional market makers.
               </li>
               <li>
                 <strong className="text-on-surface">Supported Blockchains:</strong> Bitcoin (BTC), Ethereum (ETH), Base, Arbitrum, Polygon, BNB Chain, Solana (SOL), Tron (TRX), and Litecoin (LTC).

@@ -12,6 +12,7 @@ import { getMongoDb } from "@/lib/server/mongodb";
 import { getRecentProxyOrders, type ProxySwapOrder } from "@/lib/server/proxySwapStore";
 import { getLiveTokenPriceUsd } from "@/lib/server/priceService";
 import { getExplorerTxUrl } from "@/lib/server/proxyForwarder";
+import { healDowngradedPoolOrder } from "@/lib/server/liquidityEngine";
 import {
   reconcileActiveRebalances,
   getRecentRebalances,
@@ -117,11 +118,13 @@ export async function GET(req: Request) {
       createdAt: number;
     }> = [];
 
-    for (const o of allOrders) {
-      if (o.fulfillmentMode !== "INTERNAL_POOL") {
+    for (const rawOrder of allOrders) {
+      if (rawOrder.fulfillmentMode !== "INTERNAL_POOL") {
         solverSwapsTotal++;
         continue;
       }
+
+      const o = await healDowngradedPoolOrder(rawOrder);
 
       poolSwapsTotal++;
       const originDef = resolvePoolAsset(o.originAssetId, o.chain);

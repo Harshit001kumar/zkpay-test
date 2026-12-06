@@ -20,10 +20,10 @@ async function extractQuoteParams(req: Request): Promise<SwapQuoteParams> {
     const resolvedOriginChain = body.originChain || body.fromChain || body.chain || body.origin_chain || body.srcChain || undefined;
     const resolvedDestChain = body.destinationChain || body.toChain || body.destChain || body.targetChain || body.destination_chain || body.to_chain || body.dstChain || undefined;
 
-    const sourceAsset = (body.originAsset && typeof body.originAsset === "string" && body.originAsset.startsWith("nep"))
+    const sourceAsset = (body.originAsset && typeof body.originAsset === "string" && (body.originAsset.startsWith("zkp:") || body.originAsset.startsWith("nep")))
       ? body.originAsset
       : (body.fromAsset || body.originAsset);
-    const targetAsset = (body.destinationAsset && typeof body.destinationAsset === "string" && body.destinationAsset.startsWith("nep"))
+    const targetAsset = (body.destinationAsset && typeof body.destinationAsset === "string" && (body.destinationAsset.startsWith("zkp:") || body.destinationAsset.startsWith("nep")))
       ? body.destinationAsset
       : (body.toAsset || body.destinationAsset);
     const feeRecipient = body.feeRecipient || body.partnerAddress || body.partnerFeeRecipient;
@@ -85,11 +85,11 @@ async function extractQuoteParams(req: Request): Promise<SwapQuoteParams> {
 
   const qOrigin = searchParams.get("originAsset") || "";
   const qFrom = searchParams.get("fromAsset") || "";
-  const sourceAsset = (qOrigin && qOrigin.startsWith("nep")) ? qOrigin : (qFrom || qOrigin);
+  const sourceAsset = (qOrigin && (qOrigin.startsWith("zkp:") || qOrigin.startsWith("nep"))) ? qOrigin : (qFrom || qOrigin);
 
   const qDest = searchParams.get("destinationAsset") || "";
   const qTo = searchParams.get("toAsset") || "";
-  const targetAsset = (qDest && qDest.startsWith("nep")) ? qDest : (qTo || qDest || undefined);
+  const targetAsset = (qDest && (qDest.startsWith("zkp:") || qDest.startsWith("nep"))) ? qDest : (qTo || qDest || undefined);
 
   return {
     fromAsset: sourceAsset,

@@ -13,6 +13,7 @@ import { isProxySupportedChain } from "./proxyWallets";
 import { getRecentProxyOrders, type ProxySwapOrder } from "./proxySwapStore";
 import type { DirectSwapOrder } from "./directSwapStore";
 import { getSwapQuote } from "./swapRouter";
+import { toPublicAssetId } from "./upstreamAssets";
 
 export interface SavedReceivingAddress {
   id: string;
@@ -212,7 +213,7 @@ export function resolveAllowedToken(
 ): SwapTokenItem | null {
   const clean = (assetIdOrSymbol || "").trim();
   if (!clean) return null;
-  const lower = clean.toLowerCase();
+  const lower = toPublicAssetId(clean).toLowerCase();
   const normChain = chainHint ? normalizeChain(chainHint) : undefined;
 
   const exactAsset = SWAP_ALLOWED_TOKENS.find((t) => t.assetId.toLowerCase() === lower);
@@ -285,12 +286,20 @@ export function resolveEffectivePaylinkStatus(rec: PaylinkRecord, now = Date.now
 export function sanitizePublicPaylink(rec: PaylinkRecord): PublicPaylinkView {
   const effective = resolveEffectivePaylinkStatus(rec);
   const { creatorUserId: _hidden, ...pub } = effective;
-  return pub;
+  return {
+    ...pub,
+    receiveAssetId: toPublicAssetId(pub.receiveAssetId),
+  };
 }
 
-function cachePaylink(rec: PaylinkRecord) {
-  paylinksBySlug.set(rec.slug.toLowerCase(), rec);
-  paylinksById.set(rec.id, rec);
+function cachePaylink(rec: PaylinkRecord): PaylinkRecord {
+  const normalized: PaylinkRecord = {
+    ...rec,
+    receiveAssetId: toPublicAssetId(rec.receiveAssetId),
+  };
+  paylinksBySlug.set(normalized.slug.toLowerCase(), normalized);
+  paylinksById.set(normalized.id, normalized);
+  return normalized;
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -435,8 +444,7 @@ export async function getPaylinkBySlug(slug: string): Promise<PaylinkRecord | nu
         .collection<PaylinkRecord>(PAYLINKS_COLLECTION)
         .findOne({ slug: cleanSlug }, { projection: { _id: 0 } });
       if (doc) {
-        cachePaylink(doc);
-        return doc;
+        return cachePaylink(doc);
       }
       return null;
     }
@@ -456,8 +464,7 @@ export async function getPaylinkById(id: string): Promise<PaylinkRecord | null> 
         .collection<PaylinkRecord>(PAYLINKS_COLLECTION)
         .findOne({ id: cleanId }, { projection: { _id: 0 } });
       if (doc) {
-        cachePaylink(doc);
-        return doc;
+        return cachePaylink(doc);
       }
       return null;
     }
@@ -477,8 +484,8 @@ export async function listPaylinksForUser(userId: string): Promise<PaylinkRecord
         .sort({ createdAt: -1 })
         .limit(100)
         .toArray();
-      for (const doc of docs) cachePaylink(doc);
-      return docs;
+      const normalizedDocs = docs.map((doc) => cachePaylink(doc));
+      return normalizedDocs;
     }
   } catch (err) {
     console.warn("[PaylinkStore] listPaylinksForUser Mongo warning:", err);
@@ -1162,7 +1169,7 @@ export async function computePaylinkQuote(params: {
     });
 
   // Same-asset & same-chain direct transfer (0% fee, direct to creator's address)
-  if (originToken.assetId.toLowerCase() === paylink.receiveAssetId.toLowerCase()) {
+  if (originToken.assetId.toLowerCase() === toPublicAssetId(paylink.receiveAssetId).toLowerCase()) {
     if (paylink.amountMode === "FIXED") {
       const fixedNum = Number(paylink.fixedAmount || "0");
       if (paylink.fixedCurrency === "ASSET") {

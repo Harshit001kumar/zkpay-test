@@ -32,6 +32,7 @@ import {
 import { resolveRefundAddress, isValidAddressForOriginAsset } from "@/lib/refundAddress";
 import { generateProxyDepositWallet, isProxySupportedChain, isValidBase58CheckAddress } from "./proxyWallets";
 import { getLiquidityWalletAddress, resolveSolverFeeDestination } from "./liquidityWallets";
+import { toPublicAssetId, toUpstreamAssetId } from "./upstreamAssets";
 import { getRelayerAddress } from "./relayer";
 import {
   saveProxySwapOrder,
@@ -107,9 +108,10 @@ export function isValidFeeRecipient(address?: string | null, chain?: string | nu
  * Looks up symbol + decimals for a curated origin asset.
  */
 export function getOriginTokenMeta(originAssetId: string): { symbol: string; decimals: number } | null {
-  const lower = (originAssetId || "").toLowerCase();
+  const pubId = toPublicAssetId(originAssetId);
+  const lower = pubId.toLowerCase();
   const t = SWAP_ALLOWED_TOKENS.find(
-    (x) => x.assetId === originAssetId || x.assetId.toLowerCase() === lower
+    (x) => x.assetId === pubId || x.assetId.toLowerCase() === lower
   );
   return t ? { symbol: t.symbol, decimals: t.decimals } : null;
 }
@@ -236,7 +238,6 @@ export interface FeeSplitResult {
   partnerFeeBps: number;
   partnerFeeRecipient: string | null;
   networkProtocolFeeBps: number;
-  nearIntentsProtocolFeeBps?: number;
   totalDeductionsBps: number;
   appFees: { recipient: string; fee: number }[];
   treasuryAddress: string;
@@ -273,7 +274,6 @@ export function calculateFeeSplit(
       partnerFeeBps: 0,
       partnerFeeRecipient: null,
       networkProtocolFeeBps: NEAR_INTENTS_PROTOCOL_FEE_BPS,
-      nearIntentsProtocolFeeBps: NEAR_INTENTS_PROTOCOL_FEE_BPS,
       totalDeductionsBps: NEAR_INTENTS_PROTOCOL_FEE_BPS,
       appFees: [],
       treasuryAddress: "",
@@ -310,7 +310,6 @@ export function calculateFeeSplit(
     partnerFeeBps,
     partnerFeeRecipient: cleanPartnerRecipient,
     networkProtocolFeeBps: NEAR_INTENTS_PROTOCOL_FEE_BPS,
-    nearIntentsProtocolFeeBps: NEAR_INTENTS_PROTOCOL_FEE_BPS,
     totalDeductionsBps: NEAR_INTENTS_PROTOCOL_FEE_BPS + totalCustom,
     appFees: [],
     treasuryAddress,
@@ -381,7 +380,8 @@ export async function getSupportedTokens(chain?: string | null): Promise<SwapTok
 
         // Enrich our allowlist tokens with remote data (icons, prices, contract addresses)
         const enrichedTokens: SwapToken[] = allowlistTokens.map((local) => {
-          const remote = remoteMap.get(local.assetId);
+          const remote =
+            remoteMap.get(toUpstreamAssetId(local.assetId)) || remoteMap.get(local.assetId);
           if (!remote) return local;
           return {
             ...local,
@@ -416,9 +416,15 @@ function filterTokensByChain(tokens: SwapToken[], chain?: string | null): SwapTo
  */
 export async function resolveAssetId(symbolOrAssetId: string, chainHint?: string | null): Promise<string> {
   const query = symbolOrAssetId.trim();
-  if (query.startsWith("nep141:") || query.startsWith("nep245:") || query.startsWith("1cs_v1:")) {
+  if (
+    query.startsWith("zkp:") ||
+    query.startsWith("nep141:") ||
+    query.startsWith("nep245:") ||
+    query.startsWith("1cs_v1:")
+  ) {
+    const canonicalPub = toPublicAssetId(query);
     const allowed = SWAP_ALLOWED_TOKENS.find(
-      (t) => t.assetId === query || t.assetId.toLowerCase() === query.toLowerCase()
+      (t) => t.assetId === canonicalPub || t.assetId.toLowerCase() === canonicalPub.toLowerCase()
     );
     if (!allowed) {
       const err: any = new Error(
@@ -519,15 +525,15 @@ export async function resolveAssetId(symbolOrAssetId: string, chainHint?: string
   }
 
   // 4. Fallback defaults for common coins
-  if (upper === "BTC") return "nep141:btc.omft.near";
+  if (upper === "BTC") return "zkp:btc:BTC";
   if (upper === "ETH") {
     if (normalizedChain === "base") {
       const baseEth = allTokens.find((t) => t.symbol === "ETH" && normalizeChain(t.blockchain) === "base");
       if (baseEth) return baseEth.assetId;
     }
-    return "nep141:eth.omft.near";
+    return "zkp:eth:ETH";
   }
-  if (upper === "SOL") return "nep141:sol.omft.near";
+  if (upper === "SOL") return "zkp:sol:SOL";
 
   // 5. Exact symbol match from supported tokens list
   const match = allTokens.find((t) => t.symbol === upper);
@@ -792,8 +798,6 @@ const ALLOWED_EXPLORER_HOSTS = new Set([
   "blockchair.com",
   "tronscan.org",
   "mempool.space",
-  "nearblocks.io",
-  "explorer.near-intents.org",
   "optimistic.etherscan.io",
   "snowtrace.io",
   "gnosisscan.io",
@@ -1042,16 +1046,16 @@ export async function getSwapQuote(params: SwapQuoteParams) {
     dry: true,
     swapType: "FLEX_INPUT",
     slippageTolerance: clampedSlippage,
-    originAsset: originAssetId,
+    originAsset: toUpstreamAssetId(originAssetId),
     depositType: "ORIGIN_CHAIN",
-    destinationAsset: destinationAssetId,
+    destinationAsset: toUpstreamAssetId(destinationAssetId),
     recipientType: "DESTINATION_CHAIN",
     amount: netSwapAmount, // Dry-run displays real output estimate for 100% net deposit
     recipient: effectiveRecipient,
     refundTo: effectiveRefundTo,
     refundType: "ORIGIN_CHAIN",
     deadline,
-    appFees: [], // ZERO appFees to NEAR Intents!
+    appFees: [],
   };
 
   const data = await fetchSolverApi(`${ONECLICK_API}/quote`, {
@@ -1398,16 +1402,16 @@ export async function createSwapOrder(params: CreateSwapParams) {
     dry: false, // Wet run: returns deposit address
     swapType: "FLEX_INPUT",
     slippageTolerance: clampedSlippage,
-    originAsset: originAssetId,
+    originAsset: toUpstreamAssetId(originAssetId),
     depositType: "ORIGIN_CHAIN",
-    destinationAsset: destinationAssetId,
+    destinationAsset: toUpstreamAssetId(destinationAssetId),
     recipientType: "DESTINATION_CHAIN",
     amount: fees.solverQuoteAmount.toString(), // Wet run quoted with 3.5% buffer so shortfalls/miner fees never trigger INCOMPLETE_DEPOSIT
     recipient: recipient.trim(),
     refundTo: effectiveRefundTo,
     refundType: "ORIGIN_CHAIN",
     deadline,
-    appFees: [], // ZERO appFees to NEAR Intents!
+    appFees: [],
   };
 
   const data = await fetchSolverApi(`${ONECLICK_API}/quote`, {
@@ -1596,7 +1600,8 @@ export async function createSwapOrder(params: CreateSwapParams) {
 }
 
 function formatHumanAmount(atomicStr: string, assetId: string): string {
-  const token = SWAP_ALLOWED_TOKENS.find((t) => t.assetId === assetId);
+  const pubId = toPublicAssetId(assetId);
+  const token = SWAP_ALLOWED_TOKENS.find((t) => t.assetId === pubId);
   const decimals = token?.decimals ?? 18;
   const rawNum = Number(BigInt(atomicStr)) / Math.pow(10, decimals);
   return rawNum.toFixed(Math.min(6, decimals)).replace(/\.?0+$/, "");
@@ -1642,7 +1647,10 @@ export async function getSwapStatus(depositAddress: string) {
         proxyOrder.status === "PENDING_DEPOSIT" ||
         proxyOrder.status === "DETECTED" ||
         (proxyOrder.status === "PAYING_OUT" && Boolean(proxyOrder.destinationTxHash)) ||
-        (proxyOrder.status === "SETTLED" && proxyOrder.sweepStatus === "PENDING_SWEEP")
+        (proxyOrder.status === "SETTLED" && proxyOrder.sweepStatus === "PENDING_SWEEP") ||
+        (Boolean(proxyOrder.destinationTxHash) &&
+          !proxyOrder.refundTxHash &&
+          (proxyOrder.status !== "SETTLED" || Boolean(proxyOrder.error)))
       ) {
         try {
           currentOrder = await processInternalLiquidityOrder(proxyOrder);

@@ -113,7 +113,7 @@ export function CrossChainMatrix3D() {
               <div className="h-0.5 w-10 sm:w-16 bg-primary hidden sm:block" />
               <div className="px-3 py-1.5 rounded-full bg-surface-dim border border-secondary/30 text-xs text-secondary flex items-center gap-1.5 font-medium">
                 <Zap className="w-3.5 h-3.5" />
-                <span>Intent solver route</span>
+                <span>Cross-chain liquidity route</span>
               </div>
               <div className="h-0.5 w-10 sm:w-16 bg-secondary hidden sm:block" />
             </div>

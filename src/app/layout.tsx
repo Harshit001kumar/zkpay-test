@@ -32,7 +32,7 @@ export const metadata: Metadata = {
   title: `${APP_NAME} — ${APP_DESCRIPTION}`,
   description:
     "Instant non-custodial cross-chain crypto swaps across 9 blockchains (BTC, ETH, SOL, Base, Polygon, Arbitrum, BSC, Tron, Litecoin) and Developer Swap API with 50/50 USD revenue share.",
-  keywords: ["crypto swap", "cross-chain swap", "swap api", "telegram bot swap api", "near intents", "bitcoin swap", "solana swap", "base swap", "zkpay"],
+  keywords: ["crypto swap", "cross-chain swap", "swap api", "telegram bot swap api", "non-custodial swap", "bitcoin swap", "solana swap", "base swap", "zkpay"],
   openGraph: {
     title: `${APP_NAME} — ${APP_DESCRIPTION}`,
     description:

@@ -1,5 +1,6 @@
 import crypto from "crypto";
 import { getMongoDb, isMongoConfigured } from "./mongodb";
+import { toPublicAssetId } from "./upstreamAssets";
 
 export interface PoolAssetDefinition {
   assetKey: "ltc:LTC" | "sol:SOL" | "polygon:USDT";
@@ -20,7 +21,7 @@ export const POOL_SUPPORTED_ASSETS: Record<PoolAssetDefinition["assetKey"], Pool
     chain: "ltc",
     symbol: "LTC",
     name: "Litecoin",
-    assetId: "nep141:ltc.omft.near",
+    assetId: "zkp:ltc:LTC",
     decimals: 8,
     defaultMinReserveHuman: "0.001",
     explorerAddressPrefix: "https://litecoinspace.org/address/",
@@ -31,7 +32,7 @@ export const POOL_SUPPORTED_ASSETS: Record<PoolAssetDefinition["assetKey"], Pool
     chain: "sol",
     symbol: "SOL",
     name: "Solana",
-    assetId: "nep141:sol.omft.near",
+    assetId: "zkp:sol:SOL",
     decimals: 9,
     defaultMinReserveHuman: "0.002",
     explorerAddressPrefix: "https://solscan.io/account/",
@@ -42,7 +43,7 @@ export const POOL_SUPPORTED_ASSETS: Record<PoolAssetDefinition["assetKey"], Pool
     chain: "polygon",
     symbol: "USDT",
     name: "Tether (Polygon)",
-    assetId: "nep245:v2_1.omni.hot.tg:137_3hpYoaLtt8MP1Z2GH1U473DMRKgr",
+    assetId: "zkp:polygon:USDT",
     decimals: 6,
     tokenAddress: "0xc2132D05D31c914a87C6611C10748AEb04B58e8F",
     defaultMinReserveHuman: "0",
@@ -56,7 +57,8 @@ export function resolvePoolAsset(
   chainHint?: string | null
 ): PoolAssetDefinition | null {
   const clean = (assetIdOrSymbol || "").trim();
-  const lower = clean.toLowerCase();
+  const normalizedPub = toPublicAssetId(clean);
+  const lower = normalizedPub.toLowerCase();
   const normChain = (chainHint || "").trim().toLowerCase();
 
   for (const def of Object.values(POOL_SUPPORTED_ASSETS)) {

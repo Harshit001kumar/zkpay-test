@@ -441,26 +441,77 @@ export async function getForwardedOrUncreditedProxyOrders(limit = 30): Promise<P
     .slice(0, limit);
 }
 
+const NON_TERMINAL_DOWNGRADE_STATUSES = new Set([
+  "PENDING_DEPOSIT",
+  "DETECTED",
+  "FORWARDING",
+  "EXPIRED",
+]);
+
 /**
  * Updates an existing proxy swap order with partial changes.
- * Uses atomic $set in MongoDB to prevent stale in-memory cache overwriting the database.
+ * Uses atomic $set/$unset in MongoDB and blocks stale workers from downgrading settled/paid orders.
  */
 export async function updateProxySwapOrder(
   swapId: string,
   updates: Partial<ProxySwapOrder>
 ): Promise<ProxySwapOrder | null> {
   const clean = swapId.trim();
-  const { _id, ...cleanUpdates } = updates as any;
+  const { _id, ...rawUpdates } = updates as any;
+
+  const setFields: Record<string, any> = {};
+  const unsetFields: Record<string, ""> = {};
+  for (const [k, v] of Object.entries(rawUpdates)) {
+    if (v === undefined) {
+      unsetFields[k] = "";
+    } else {
+      setFields[k] = v;
+    }
+  }
+
+  const updateOp: Record<string, any> = {};
+  if (Object.keys(setFields).length > 0) updateOp.$set = setFields;
+  if (Object.keys(unsetFields).length > 0) updateOp.$unset = unsetFields;
+  if (Object.keys(updateOp).length === 0) {
+    return getProxyOrderBySwapId(clean);
+  }
+
+  const isDowngradeAttempt =
+    typeof setFields.status === "string" && NON_TERMINAL_DOWNGRADE_STATUSES.has(setFields.status);
 
   try {
     const db = await getMongoDb();
     if (db) {
       const collection = db.collection<ProxySwapOrder>("proxy_swap_orders");
-      const res = await collection.findOneAndUpdate(
-        { $or: [{ swapId: clean }, { proxyDepositAddress: clean }, { proxyDepositAddress: clean.toLowerCase() }] } as any,
-        { $set: cleanUpdates },
-        { returnDocument: "after" }
-      );
+      const baseMatch = {
+        $or: [
+          { swapId: clean },
+          { proxyDepositAddress: clean },
+          { proxyDepositAddress: clean.toLowerCase() },
+        ],
+      };
+      const filter = isDowngradeAttempt
+        ? {
+            $and: [
+              baseMatch,
+              { status: { $nin: ["SETTLED", "REFUNDED", "RECOVERED"] } },
+              {
+                $nor: [
+                  {
+                    fulfillmentMode: "INTERNAL_POOL",
+                    destinationTxHash: { $exists: true, $nin: [null, ""] },
+                  },
+                ],
+              },
+            ],
+          }
+        : setFields.error && !setFields.status
+        ? { $and: [baseMatch, { status: { $ne: "SETTLED" } }] }
+        : baseMatch;
+
+      const res = await collection.findOneAndUpdate(filter as any, updateOp, {
+        returnDocument: "after",
+      });
       const updatedDoc = (res && typeof res === "object" && "value" in res ? (res as any).value : res) as ProxySwapOrder | null;
       if (updatedDoc) {
         // Invalidate stale in-memory cached entries and set the fresh atomic document
@@ -468,6 +519,15 @@ export async function updateProxySwapOrder(
         ordersByAddress.set(updatedDoc.proxyDepositAddress.toLowerCase(), updatedDoc);
         ordersByAddress.set(updatedDoc.proxyDepositAddress, updatedDoc);
         return updatedDoc;
+      }
+      if (isDowngradeAttempt || (setFields.error && !setFields.status)) {
+        const protectedDoc = await collection.findOne(baseMatch as any);
+        if (protectedDoc) {
+          ordersBySwapId.set(protectedDoc.swapId, protectedDoc);
+          ordersByAddress.set(protectedDoc.proxyDepositAddress.toLowerCase(), protectedDoc);
+          ordersByAddress.set(protectedDoc.proxyDepositAddress, protectedDoc);
+          return protectedDoc;
+        }
       }
     }
   } catch (err) {
@@ -482,7 +542,23 @@ export async function updateProxySwapOrder(
     ordersByAddress.get(clean);
   if (!existing) return null;
 
-  const updated: ProxySwapOrder = { ...existing, ...cleanUpdates };
+  if (
+    isDowngradeAttempt &&
+    (existing.status === "SETTLED" ||
+      existing.status === "REFUNDED" ||
+      existing.status === "RECOVERED" ||
+      (existing.fulfillmentMode === "INTERNAL_POOL" && Boolean(existing.destinationTxHash)))
+  ) {
+    return existing;
+  }
+  if (setFields.error && !setFields.status && existing.status === "SETTLED") {
+    return existing;
+  }
+
+  const updated: ProxySwapOrder = { ...existing, ...setFields };
+  for (const k of Object.keys(unsetFields)) {
+    delete (updated as any)[k];
+  }
   ordersByAddress.set(updated.proxyDepositAddress.toLowerCase(), updated);
   ordersByAddress.set(updated.proxyDepositAddress, updated);
   ordersBySwapId.set(updated.swapId, updated);

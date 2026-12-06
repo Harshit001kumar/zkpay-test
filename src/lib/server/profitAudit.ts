@@ -1,5 +1,6 @@
 import { formatUnits } from "viem";
 import { normalizeChain, SWAP_ALLOWED_TOKENS } from "@/lib/constants";
+import { toPublicAssetId } from "./upstreamAssets";
 import { getMongoDb } from "./mongodb";
 import { getRecentProxyOrders, type ProxySwapOrder } from "./proxySwapStore";
 import type { DirectSwapOrder } from "./directSwapStore";
@@ -19,8 +20,9 @@ export function resolveAuditTokenMeta(
   fromAsset?: string,
   chain?: string
 ): { symbol: string; decimals: number } {
+  const pubOriginId = toPublicAssetId(originAssetId || "").toLowerCase();
   const match = SWAP_ALLOWED_TOKENS.find(
-    (t) => t.assetId.toLowerCase() === (originAssetId || "").toLowerCase()
+    (t) => t.assetId.toLowerCase() === pubOriginId
   );
   if (match) {
     return { symbol: match.symbol.toUpperCase(), decimals: match.decimals };

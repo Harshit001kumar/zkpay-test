@@ -19,6 +19,7 @@ import { getLiveTokenPriceUsd } from "./priceService";
 import { isValidAddressForOriginAsset } from "@/lib/refundAddress";
 import { getMongoDb } from "./mongodb";
 import { recordAdminAudit } from "./adminAuth";
+import { toUpstreamAssetId } from "./upstreamAssets";
 
 const ONECLICK_API = "https://1click.chaindefuser.com/v0";
 
@@ -162,9 +163,9 @@ export function buildRebalanceOneClickPayload(params: {
     dry: params.dry,
     swapType: "FLEX_INPUT" as const,
     slippageTolerance: params.slippageBps,
-    originAsset: params.fromDef.assetId,
+    originAsset: toUpstreamAssetId(params.fromDef.assetId),
     depositType: "ORIGIN_CHAIN" as const,
-    destinationAsset: params.toDef.assetId,
+    destinationAsset: toUpstreamAssetId(params.toDef.assetId),
     recipientType: "DESTINATION_CHAIN" as const,
     amount: params.amountAtomic.toString(),
     recipient: params.toWalletAddress,
@@ -210,7 +211,7 @@ async function fetchOneClickJson(
     });
   } catch {
     const err: any = new Error(
-      "NEAR Intents 1Click network is temporarily unreachable. Please retry shortly."
+      "External liquidity router is temporarily unreachable. Please retry shortly."
     );
     err.statusCode = 503;
     throw err;
@@ -227,7 +228,7 @@ async function fetchOneClickJson(
     trimmed.includes("<!DOCTYPE")
   ) {
     const err: any = new Error(
-      "NEAR Intents 1Click solver network is temporarily unavailable. Please retry in a moment."
+      "External liquidity router is temporarily unavailable. Please retry in a moment."
     );
     err.statusCode = 503;
     throw err;
@@ -237,7 +238,7 @@ async function fetchOneClickJson(
   try {
     data = JSON.parse(text);
   } catch {
-    const err: any = new Error("Unexpected response from 1Click solver API.");
+    const err: any = new Error("Unexpected response from external liquidity router.");
     err.statusCode = 502;
     throw err;
   }
@@ -247,7 +248,7 @@ async function fetchOneClickJson(
       data?.message ||
       (typeof data?.error === "string"
         ? data.error
-        : "1Click solver rejected the rebalance quote.");
+        : "External liquidity router rejected the rebalance quote.");
     const minMatch =
       rawMsg.match(/try at least\s+(\d+)/i) || rawMsg.match(/minimum\s+.*?(\d+)/i);
     if (minMatch && fromDef) {

@@ -130,7 +130,7 @@ export default function AdminPage() {
   const [isRejectingPayout, setIsRejectingPayout] = useState(false);
   const [rejectPayoutError, setRejectPayoutError] = useState<string | null>(null);
 
-  // Cross-Chain Deposit Lookup State (NEAR Intents)
+  // Cross-Chain Deposit Lookup State
   const [shiftIdInput, setShiftIdInput] = useState("");
   const [shiftData, setShiftData] = useState<any>(null);
   const [isSearchingShift, setIsSearchingShift] = useState(false);
@@ -616,12 +616,12 @@ export default function AdminPage() {
       });
       const data = await res.json();
       if (!res.ok || !data?.success) {
-        throw new Error(data?.error || "Failed to fetch 1Click rebalance quote");
+        throw new Error(data?.error || "Failed to fetch rebalance quote");
       }
       setRebalanceQuote(data.quote);
     } catch (err: any) {
       setRebalanceQuote(null);
-      setRebalanceError(err?.message || "Failed to fetch 1Click rebalance quote");
+      setRebalanceError(err?.message || "Failed to fetch rebalance quote");
     } finally {
       setIsQuotingRebalance(false);
     }
@@ -650,18 +650,18 @@ export default function AdminPage() {
       });
       const data = await res.json();
       if (!res.ok || !data?.success) {
-        throw new Error(data?.error || "Failed to execute 1Click rebalance");
+        throw new Error(data?.error || "Failed to execute rebalance");
       }
       const rb = data.rebalance;
       setWithdrawLiquidityResult(
-        `1Click rebalance submitted: ${rb.amountInFormatted} ${rb.fromSymbol} → ~${rb.estimatedAmountOutFormatted} ${rb.toSymbol} (0% ZkPay fee)`
+        `Pool rebalance submitted: ${rb.amountInFormatted} ${rb.fromSymbol} → ~${rb.estimatedAmountOutFormatted} ${rb.toSymbol} (0% ZkPay fee)`
       );
       setRebalanceModalOpen(false);
       setRebalanceQuote(null);
       setRebalanceAmountInput("");
       await loadAdminLiquidity();
     } catch (err: any) {
-      setRebalanceError(err?.message || "Failed to execute 1Click rebalance");
+      setRebalanceError(err?.message || "Failed to execute rebalance");
     } finally {
       setIsExecutingRebalance(false);
     }
@@ -1270,7 +1270,7 @@ export default function AdminPage() {
                       True Net P&amp;L &amp; Leak Audit
                     </h3>
                     <p className="text-[11px] text-outline font-sans tabular-nums">
-                      Audits every swap, gas advance, pool sweep, refund, and 1Click rebalance for margin leaks
+                      Audits every swap, gas advance, pool sweep, refund, and pool rebalance for margin leaks
                     </p>
                   </div>
                 </div>
@@ -1342,7 +1342,7 @@ export default function AdminPage() {
 
               {!profitAudit ? (
                 <p className="text-xs text-outline font-sans tabular-nums">
-                  Click <strong className="text-white">Run P&amp;L Audit</strong> to scan up to 1,500 live orders and compute exact net profit after relayer gas, refunds, partner shares, and 1Click rebalance slippage.
+                  Click <strong className="text-white">Run P&amp;L Audit</strong> to scan up to 1,500 live orders and compute exact net profit after relayer gas, refunds, partner shares, and pool rebalance slippage.
                 </p>
               ) : (
                 <div className="space-y-4 text-xs font-sans tabular-nums">
@@ -1440,7 +1440,7 @@ export default function AdminPage() {
 
                     <div className="p-3 rounded-xl bg-white/[0.02] border border-white/10">
                       <span className="text-[10px] font-bold text-outline uppercase block">
-                        1Click Solver Proxy
+                        External Router Proxy
                       </span>
                       <p className="text-sm font-bold text-white mt-0.5">
                         Net ${profitAudit.byRoute.solverProxy.netAfterGasUsd.toFixed(4)} ·{" "}
@@ -2747,12 +2747,12 @@ export default function AdminPage() {
                 </div>
               )}
 
-              {/* Active / Recent 1Click Pool Rebalances Strip */}
+              {/* Active / Recent Pool Rebalances Strip */}
               {Array.isArray(liquidityData?.rebalances) && liquidityData.rebalances.length > 0 && (
                 <div className="p-3.5 rounded-xl bg-black/40 border border-white/10 space-y-2 text-xs font-sans tabular-nums">
                   <div className="flex items-center justify-between">
                     <span className="text-[10px] font-bold text-outline uppercase tracking-wider">
-                      1Click Pool Rebalances (0% Fee)
+                      Pool Rebalances (0% Fee)
                     </span>
                     <span className="text-[10px] text-outline">
                       {liquidityData.rebalances.some(
@@ -3508,14 +3508,14 @@ export default function AdminPage() {
               </div>
             )}
 
-            {/* Internal Liquidity Pool Swap (1Click Rebalance) Modal */}
+            {/* Internal Liquidity Pool Swap (External Router Rebalance) Modal */}
             {rebalanceModalOpen && (
               <div className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-4">
                 <div className="w-full max-w-md bg-surface border border-white/15 rounded-3xl p-5 sm:p-6 space-y-4">
                   <div className="flex items-center justify-between pb-3 border-b border-white/10">
                     <div className="flex items-center gap-2">
                       <h4 className="text-sm font-bold text-white font-sans tabular-nums">
-                        Rebalance Liquidity (1Click)
+                        Rebalance Liquidity Pool
                       </h4>
                       <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-success/20 text-success border border-success/30">
                         0% Fee
@@ -3695,7 +3695,7 @@ export default function AdminPage() {
                       </div>
                     </div>
 
-                    {/* 1Click Quote Preview Card */}
+                    {/* Rebalance Quote Preview Card */}
                     {rebalanceQuote && (
                       <div className="p-3.5 rounded-2xl bg-black/50 border border-primary/30 space-y-2">
                         <div className="flex items-center justify-between">
@@ -3715,7 +3715,7 @@ export default function AdminPage() {
                         </div>
                         <div className="flex items-center justify-between text-[11px]">
                           <span className="text-outline">ZkPay Platform Fee</span>
-                          <span className="text-success font-bold">0% (Direct 1Click)</span>
+                          <span className="text-success font-bold">0% (Direct Router)</span>
                         </div>
                         <div className="flex items-center justify-between text-[11px]">
                           <span className="text-outline">Destination Hot Wallet</span>
@@ -3749,7 +3749,7 @@ export default function AdminPage() {
                           disabled={isQuotingRebalance || !rebalanceAmountInput.trim()}
                           className="flex-1 py-2.5 rounded-xl bg-primary hover:bg-primary/90 text-white font-bold disabled:opacity-50"
                         >
-                          {isQuotingRebalance ? "Quoting 1Click…" : "Preview 1Click Quote"}
+                          {isQuotingRebalance ? "Quoting…" : "Preview Rebalance Quote"}
                         </button>
                       ) : (
                         <>

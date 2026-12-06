@@ -4,6 +4,7 @@ import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { getAddress } from "viem";
 import { encryptKey } from "./cryptoVault";
 import { normalizeChain, SWAP_ALLOWED_TOKENS } from "@/lib/constants";
+import { toPublicAssetId } from "./upstreamAssets";
 
 const BASE58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 
@@ -162,8 +163,9 @@ export function generateProxyDepositWallet(chain: string): GeneratedProxyWallet 
 function extractCleanSymbol(fromAsset?: string | null): string {
   if (!fromAsset) return "";
   const raw = fromAsset.trim();
+  const pubRaw = toPublicAssetId(raw).toLowerCase();
   const found = SWAP_ALLOWED_TOKENS.find(
-    (t) => t.assetId.toLowerCase() === raw.toLowerCase() || t.symbol.toLowerCase() === raw.toLowerCase()
+    (t) => t.assetId.toLowerCase() === pubRaw || t.symbol.toLowerCase() === raw.toLowerCase()
   );
   if (found) return found.symbol.toUpperCase();
 
@@ -173,6 +175,7 @@ function extractCleanSymbol(fromAsset?: string | null): string {
 
   if (s.includes(":")) {
     const parts = s.split(":");
+    if (parts[0] === "ZKP" && parts[2]) return parts[2];
     const lastPart = parts[parts.length - 1];
     if (lastPart.includes("-")) return lastPart.split("-")[0];
     const middlePart = parts[1]?.split(".")[0] || "";

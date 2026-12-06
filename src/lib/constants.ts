@@ -53,33 +53,29 @@ export const APP_NAME = "ZkPay";
 export const APP_DESCRIPTION = "Instant Cross-Chain Swap Engine & Developer API";
 
 // ─── SWAP API: Curated Token Allowlist ───
-// assetId values sourced from GET https://1click.chaindefuser.com/v0/tokens
 // Only tokens listed here are exposed by ZkPay's /swap/tokens endpoint and accepted by /swap/quote + /swap/create.
 export const SWAP_ALLOWED_TOKENS = [
   // ── BTC ──
-  { symbol: "BTC", name: "Bitcoin", assetId: "nep141:btc.omft.near", blockchain: "btc", decimals: 8 },
+  { symbol: "BTC", name: "Bitcoin", assetId: "zkp:btc:BTC", blockchain: "btc", decimals: 8 },
   // ── ETH ──
-  { symbol: "ETH", name: "Ethereum", assetId: "nep141:eth.omft.near", blockchain: "eth", decimals: 18 },
-  { symbol: "ETH", name: "Ethereum (Base)", assetId: "nep141:base.omft.near", blockchain: "base", decimals: 18 },
-  // { symbol: "ETH", name: "Ethereum (Arbitrum)", assetId: "nep141:arb.omft.near", blockchain: "arb", decimals: 18 }, // TEMPORARILY DISABLED (Relayer out of gas on Arb)
+  { symbol: "ETH", name: "Ethereum", assetId: "zkp:eth:ETH", blockchain: "eth", decimals: 18 },
+  { symbol: "ETH", name: "Ethereum (Base)", assetId: "zkp:base:ETH", blockchain: "base", decimals: 18 },
   // ── SOL ──
-  { symbol: "SOL", name: "Solana", assetId: "nep141:sol.omft.near", blockchain: "sol", decimals: 9 },
+  { symbol: "SOL", name: "Solana", assetId: "zkp:sol:SOL", blockchain: "sol", decimals: 9 },
   // ── Stablecoins: USDC ──
-  { symbol: "USDC", name: "USDC (Base)", assetId: "nep141:base-0x833589fcd6edb6e08f4c7c32d4f71b54bda02913.omft.near", blockchain: "base", decimals: 6 },
-  { symbol: "USDC", name: "USDC (Ethereum)", assetId: "nep141:eth-0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48.omft.near", blockchain: "eth", decimals: 6 },
-  { symbol: "USDC", name: "USDC (Solana)", assetId: "nep141:sol-5ce3bf3a31af18be40ba30f721101b4341690186.omft.near", blockchain: "sol", decimals: 6 },
-  // { symbol: "USDC", name: "USDC (Arbitrum)", assetId: "nep141:arb-0xaf88d065e77c8cc2239327c5edb3a432268e5831.omft.near", blockchain: "arb", decimals: 6 }, // TEMPORARILY DISABLED (Relayer out of gas on Arb)
-  { symbol: "USDC", name: "USDC (Polygon)", assetId: "nep245:v2_1.omni.hot.tg:137_qiStmoQJDQPTebaPjgx5VBxZv6L", blockchain: "polygon", decimals: 6 },
+  { symbol: "USDC", name: "USDC (Base)", assetId: "zkp:base:USDC", blockchain: "base", decimals: 6 },
+  { symbol: "USDC", name: "USDC (Ethereum)", assetId: "zkp:eth:USDC", blockchain: "eth", decimals: 6 },
+  { symbol: "USDC", name: "USDC (Solana)", assetId: "zkp:sol:USDC", blockchain: "sol", decimals: 6 },
+  { symbol: "USDC", name: "USDC (Polygon)", assetId: "zkp:polygon:USDC", blockchain: "polygon", decimals: 6 },
   // ── Stablecoins: USDT ──
-  { symbol: "USDT", name: "Tether (Ethereum)", assetId: "nep141:eth-0xdac17f958d2ee523a2206206994597c13d831ec7.omft.near", blockchain: "eth", decimals: 6 },
-  { symbol: "USDT", name: "Tether (Solana)", assetId: "nep141:sol-c800a4bd850783ccb82c2b2c7e84175443606352.omft.near", blockchain: "sol", decimals: 6 },
-  { symbol: "USDT", name: "Tether (TRC20)", assetId: "nep141:tron-d28a265909efecdcee7c5028585214ea0b96f015.omft.near", blockchain: "tron", decimals: 6 },
-  { symbol: "USDT", name: "Tether (Polygon)", assetId: "nep245:v2_1.omni.hot.tg:137_3hpYoaLtt8MP1Z2GH1U473DMRKgr", blockchain: "polygon", decimals: 6 },
+  { symbol: "USDT", name: "Tether (Ethereum)", assetId: "zkp:eth:USDT", blockchain: "eth", decimals: 6 },
+  { symbol: "USDT", name: "Tether (Solana)", assetId: "zkp:sol:USDT", blockchain: "sol", decimals: 6 },
+  { symbol: "USDT", name: "Tether (TRC20)", assetId: "zkp:tron:USDT", blockchain: "tron", decimals: 6 },
+  { symbol: "USDT", name: "Tether (Polygon)", assetId: "zkp:polygon:USDT", blockchain: "polygon", decimals: 6 },
   // ── Other majors ──
-  { symbol: "BNB", name: "BNB (BSC)", assetId: "nep245:v2_1.omni.hot.tg:56_11111111111111111111", blockchain: "bsc", decimals: 18 },
-  // { symbol: "ARB", name: "Arbitrum", assetId: "nep141:arb-0x912ce59144191c1204e64559fe8253a0e49e6548.omft.near", blockchain: "arb", decimals: 18 }, // TEMPORARILY DISABLED (Relayer out of gas on Arb)
-  { symbol: "TRX", name: "Tron", assetId: "nep141:tron.omft.near", blockchain: "tron", decimals: 6 },
-  { symbol: "LTC", name: "Litecoin", assetId: "nep141:ltc.omft.near", blockchain: "ltc", decimals: 8 },
+  { symbol: "BNB", name: "BNB (BSC)", assetId: "zkp:bsc:BNB", blockchain: "bsc", decimals: 18 },
+  { symbol: "TRX", name: "Tron", assetId: "zkp:tron:TRX", blockchain: "tron", decimals: 6 },
+  { symbol: "LTC", name: "Litecoin", assetId: "zkp:ltc:LTC", blockchain: "ltc", decimals: 8 },
 ] as const;
 
 export const DEPOSIT_ASSETS = SWAP_ALLOWED_TOKENS;
@@ -92,7 +88,7 @@ export const TEMPORARILY_DISABLED_CHAINS = new Set(["arb", "arbitrum"]);
 export const TARGET_ASSET = {
   coin: "USDC",
   network: "base",
-  assetId: "nep141:base-0x833589fcd6edb6e08f4c7c32d4f71b54bda02913.omft.near",
+  assetId: "zkp:base:USDC",
   decimals: 6,
 };
 
@@ -109,17 +105,16 @@ export const DESTINATION_FALLBACK_ADDRESSES: Record<string, string> = {
   btc: process.env.TREASURY_BTC || "bc1qg52t5l20hfhmk7nkwe62s4xt3qr2fedwqmu6up",
   tron: process.env.TREASURY_TRON || "TSsMeYZRBVp2oSocHbbZJJPSWLFKaAy28j",
   ltc: process.env.TREASURY_LTC || "LdmUa92dDxtp84nwJQgdjmayJqE1ESKza4",
-  near: process.env.TREASURY_NEAR || "",
 };
 
 export const TREASURY_ADDRESSES = DESTINATION_FALLBACK_ADDRESSES;
 
 /**
- * Extracts the blockchain identifier from a NEAR Intents assetId.
+ * Extracts the blockchain identifier from a ZkPay assetId.
  */
 export function resolveChainFromAssetId(assetId: string): string | null {
   if (!assetId) return null;
-  const match = SWAP_ALLOWED_TOKENS.find((t) => t.assetId === assetId);
+  const match = SWAP_ALLOWED_TOKENS.find((t) => t.assetId.toLowerCase() === assetId.toLowerCase());
   if (match) return match.blockchain;
 
   const lower = assetId.toLowerCase();
@@ -130,7 +125,7 @@ export function resolveChainFromAssetId(assetId: string): string | null {
   if (lower.includes(":btc")) return "btc";
   if (lower.includes(":tron")) return "tron";
   if (lower.includes(":ltc")) return "ltc";
-  if (lower.includes(":56_") || lower.includes("56_")) return "bsc";
+  if (lower.includes(":bsc") || lower.includes(":bnb") || lower.includes(":56_") || lower.includes("56_")) return "bsc";
   if (lower.includes(":polygon") || lower.includes(":matic") || lower.includes("137_") || lower.includes(":pol")) return "polygon";
   return null;
 }
@@ -150,7 +145,6 @@ export function normalizeChain(chain?: string | null): string | undefined {
   if (c === "btc" || c === "bitcoin") return "btc";
   if (c === "polygon" || c === "matic" || c === "pol" || c === "137") return "polygon";
   if (c === "ltc" || c === "litecoin") return "ltc";
-  if (c === "near") return "near";
   return c;
 }
 
@@ -164,9 +158,6 @@ export function isZeroFeeChain(chain?: string | null): boolean {
 }
 
 export function getFeeRecipientAddress(): string {
-  if (process.env.TREASURY_NEAR && process.env.TREASURY_NEAR.trim() !== "") {
-    return process.env.TREASURY_NEAR.trim();
-  }
   return (
     process.env.NEXT_PUBLIC_DEPOSIT_FEE_RECIPIENT ||
     process.env.NEXT_PUBLIC_TREASURY_ADDRESS ||

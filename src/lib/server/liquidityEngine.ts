@@ -441,6 +441,58 @@ export async function sweepInternalProxyToLiquidityWallet(
 }
 
 /**
+ * Repairs an INTERNAL_POOL order whose payout & sweep already completed on-chain
+ * if a stale worker downgraded its status (e.g. PENDING_DEPOSIT / EXPIRED) or attached a sweep error.
+ */
+export async function healDowngradedPoolOrder(order: ProxySwapOrder): Promise<ProxySwapOrder> {
+  if (
+    order.fulfillmentMode !== "INTERNAL_POOL" ||
+    !order.destinationTxHash ||
+    order.refundTxHash ||
+    (order.sweepStatus !== "SWEPT" && !order.sweepTxHash) ||
+    (order.status === "SETTLED" && !order.error)
+  ) {
+    return order;
+  }
+
+  const healed =
+    (await updateProxySwapOrder(order.swapId, {
+      status: "SETTLED",
+      sweepStatus: "SWEPT",
+      forwardTxHash: order.forwardTxHash || order.destinationTxHash,
+      depositTxHash: order.depositTxHash || order.sweepTxHash,
+      error: undefined,
+    })) || {
+      ...order,
+      status: "SETTLED" as const,
+      sweepStatus: "SWEPT" as const,
+      error: undefined,
+    };
+
+  if (!healed.feeCredited) {
+    await creditPartnerFeeOnSettlement(healed).catch(() => {});
+  }
+  if (healed.paylinkId) {
+    const originDef = resolvePoolAsset(healed.originAssetId, healed.chain);
+    import("./paylinkStore")
+      .then((m) =>
+        m.markPaylinkPaidIfSingleUse(healed.paylinkId!, {
+          swapId: healed.swapId,
+          txHash: healed.destinationTxHash || healed.forwardTxHash,
+          explorerUrl: healed.destinationExplorerUrl,
+          fromAsset: originDef?.symbol || healed.fromAsset,
+          fromChain: healed.chain,
+          amountIn: healed.totalAmountFormatted,
+          amountOut: healed.settledAmountFormatted || healed.expectedAmountOutFormatted,
+          mode: "SWAP",
+        })
+      )
+      .catch(() => {});
+  }
+  return healed;
+}
+
+/**
  * Processes an active INTERNAL_POOL swap order:
  * 1. Verifies strict 1-confirmation deposit on LTC (or confirmed balance on SOL/Polygon).
  * 2. Atomically claims payout lock in MongoDB to prevent double-payout across instances.
@@ -451,6 +503,8 @@ export async function processInternalLiquidityOrder(
   order: ProxySwapOrder
 ): Promise<ProxySwapOrder> {
   if (order.fulfillmentMode !== "INTERNAL_POOL") return order;
+
+  order = await healDowngradedPoolOrder(order);
 
   if (order.status === "SETTLED") {
     if (order.sweepStatus === "PENDING_SWEEP") {
@@ -477,8 +531,15 @@ export async function processInternalLiquidityOrder(
     return order;
   }
 
-  // Reconcile an in-flight PAYING_OUT order if a previous payout broadcast timed out awaiting receipt
-  if (order.status === "PAYING_OUT") {
+  // Reconcile an in-flight PAYING_OUT order (or any downgraded order with a broadcast destinationTxHash)
+  if (
+    order.status === "PAYING_OUT" ||
+    (Boolean(order.destinationTxHash) &&
+      !order.refundTxHash &&
+      order.status !== "REFUNDED" &&
+      order.status !== "REFUND_PENDING" &&
+      order.status !== "REFUNDING")
+  ) {
     if (!order.destinationTxHash) {
       return order;
     }

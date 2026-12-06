@@ -44,27 +44,59 @@ Rate limit: 60 req/min (IP) · 300 req/min (API Key)
 Response:
 {
   "success": true,
-  "count": 17,
+  "count": 15,
   "tokens": [
-    { "assetId": "nep141:sol.omft.near", "symbol": "SOL", "name": "Solana", "blockchain": "sol", "decimals": 9 },
-    { "assetId": "nep141:base-0x833589fcd6edb6e08f4c7c32d4f71b54bda02913.omft.near", "symbol": "USDC", "name": "USDC (Base)", "blockchain": "base", "decimals": 6 },
-    { "assetId": "nep141:btc.omft.near", "symbol": "BTC", "name": "Bitcoin", "blockchain": "btc", "decimals": 8 }
+    { "assetId": "zkp:sol:SOL", "symbol": "SOL", "name": "Solana", "blockchain": "sol", "decimals": 9 },
+    { "assetId": "zkp:base:USDC", "symbol": "USDC", "name": "USDC (Base)", "blockchain": "base", "decimals": 6 },
+    { "assetId": "zkp:btc:BTC", "symbol": "BTC", "name": "Bitcoin", "blockchain": "btc", "decimals": 8 }
   ]
 }
 
 ### 2. GET /api/v1/swap/quote?fromAsset={}&toAsset={}&amount={}&chain={}&destinationChain={}
-Preview swap pricing, 50/50 partner fee breakdown, and execution plan. Dry run — no funds committed.
+Preview swap pricing, 50/50 partner fee breakdown, and execution plan. Dry run — no funds committed. (Also accepts POST JSON.)
 Pass \`X-API-Key\` header so the quote reflects your 50/50 partner split.
 Rate limit: 30 req/min (IP) · 120 req/min (API Key)
 
 Query params:
-- fromAsset (required): Token symbol like "SOL", "ETH", "LTC", "USDC"
-- toAsset (optional): Destination token symbol like "USDC", "SOL". Defaults to Base USDC if omitted.
+- fromAsset (required): Token symbol like "SOL", "ETH", "LTC", "USDC" or ZkPay assetId ("zkp:sol:SOL")
+- toAsset (optional): Destination token symbol like "USDC", "SOL" or assetId. Defaults to Base USDC if omitted.
 - amount (required): Integer string in ATOMIC UNITS (see conversion table below)
-- chain (optional): Source chain e.g. "sol", "base", "polygon", "ltc", "arb", "bsc", "eth", "btc"
+- originChain / chain (optional): Source chain e.g. "sol", "base", "polygon", "ltc", "bsc", "eth", "btc", "tron"
 - destinationChain (optional): Target chain e.g. "base", "sol", "polygon". Defaults to Base if omitted.
-- totalFeeBps (optional): Total custom fee in bps (range: 20–450 bps, default 200 = 2.00%, split 50/50 between Partner and ZkPay).
+- totalFeeBps (optional): Total custom fee in bps (range: 170–500 bps, default 200 = 2.00%, split 50/50 between Partner and ZkPay).
 - slippageBps (optional): Slippage tolerance in bps (range: 10–500 bps, default 100 = 1.00%).
+
+Response:
+{
+  "success": true,
+  "quote": {
+    "quoteId": "q_1765019200000",
+    "swapType": "FLEX_INPUT",
+    "originAsset": "zkp:sol:SOL",
+    "destinationAsset": "zkp:base:USDC",
+    "totalAmountIn": "1000000000",
+    "netSwapAmount": "980000000",
+    "feeAmount": "20000000",
+    "amountIn": "980000000",
+    "amountInFormatted": "0.98",
+    "amountOut": "137200000",
+    "amountOutFormatted": "137.2",
+    "minAmountOut": "135828000",
+    "minAmountOutFormatted": "135.828",
+    "feeBreakdown": {
+      "isDirectRoute": false,
+      "totalCustomFeeBps": 200,
+      "feeAmount": "20000000",
+      "fixedFeeAmount": "0",
+      "zkpayFeeAmount": "10000000",
+      "partnerFeeAmount": "10000000",
+      "split": { "zkpayFeeBps": 100, "partnerFeeBps": 100, "partnerFeeRecipient": "0x...", "treasuryAddress": "..." }
+    },
+    "slippageBps": 100,
+    "timeEstimateSeconds": 45,
+    "expiresAt": "2026-12-06T11:22:00.000Z"
+  }
+}
 
 ### 3. POST /api/v1/swap/create
 Generate a single-use deposit address and lock a quote for cross-chain execution.
@@ -86,7 +118,21 @@ Request body:
 ### 4. GET /api/v1/swap/status?depositAddress={address}
 Poll real-time swap execution status.
 Rate limit: 60 req/min (IP) · 240 req/min (API Key)
-Statuses: pending → processing → settled / failed / refunded
+Statuses: pending → processing → settled | failed | refunded | expired
+
+Response:
+{
+  "success": true,
+  "depositAddress": "...",
+  "status": "settled",
+  "rawStatus": "SETTLED",
+  "depositedAmount": "1.0",
+  "settledAmount": "137.2",
+  "destinationTxHash": "0x...",
+  "destinationExplorerUrl": "https://basescan.org/tx/0x...",
+  "originTxHash": "...",
+  "updatedAt": "2026-12-06T11:10:00.000Z"
+}
 
 ## CRITICAL: Atomic Units Conversion Table
 ALL amounts MUST be integer strings in atomic/base units. NEVER pass decimals like "0.01".

@@ -64,7 +64,7 @@ export default function TermsOfServicePage() {
             </div>
             <h3 className="font-bold text-on-surface text-base">Solver-Based Routing</h3>
             <p className="text-xs text-on-surface-variant leading-relaxed">
-              Cross-chain orders are settled via NEAR Intents 1Click solver networks across 9 blockchains using competitive market-maker quotes.
+              Cross-chain orders are settled via ZkPay cross-chain liquidity and settlement networks across 9 blockchains using competitive market-maker quotes.
             </p>
           </div>
 

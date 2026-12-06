@@ -12,6 +12,7 @@ import {
 import { ProxySwapOrder, getRecentProxyOrders } from "@/lib/server/proxySwapStore";
 import { getLiveTokenPriceUsd } from "@/lib/server/priceService";
 import { CONTRACTS, SWAP_ALLOWED_TOKENS, getTreasuryAddressForChain } from "@/lib/constants";
+import { toPublicAssetId } from "@/lib/server/upstreamAssets";
 import {
    getResilientPublicClientForChain,
   fetchResilientSolanaRpc,
@@ -49,8 +50,9 @@ function resolveCanonicalAsset(order: { fromAsset?: string; originAssetId?: stri
   symbol: string;
   decimals: number;
 } {
+  const pubOriginId = toPublicAssetId(order.originAssetId || "").toLowerCase();
   const found = SWAP_ALLOWED_TOKENS.find(
-    (t) => t.assetId.toLowerCase() === (order.originAssetId || "").toLowerCase()
+    (t) => t.assetId.toLowerCase() === pubOriginId
   );
   if (found) {
     return { symbol: found.symbol.toUpperCase(), decimals: found.decimals };

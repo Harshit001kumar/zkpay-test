@@ -7,6 +7,7 @@ import {
   fetchResilientSolanaRpc,
 } from "./rpcConfig";
 import type { PaylinkRecord } from "./paylinkStore";
+import { toPublicAssetId } from "./upstreamAssets";
 
 export type DirectWatchStatus = "AWAITING_TX" | "DETECTED" | "CONFIRMED" | "EXPIRED";
 
@@ -204,8 +205,9 @@ export async function startDirectPaylinkWatch(params: {
   const { paylink } = params;
   const chain = normalizeChain(paylink.receiveChain) || paylink.receiveChain.toLowerCase();
   const symbol = paylink.receiveSymbol.toUpperCase();
+  const canonicalReceiveId = toPublicAssetId(paylink.receiveAssetId).toLowerCase();
   const tokenMeta = SWAP_ALLOWED_TOKENS.find(
-    (t) => t.assetId.toLowerCase() === paylink.receiveAssetId.toLowerCase()
+    (t) => t.assetId.toLowerCase() === canonicalReceiveId
   );
   const decimals = tokenMeta?.decimals ?? paylink.receiveDecimals;
 

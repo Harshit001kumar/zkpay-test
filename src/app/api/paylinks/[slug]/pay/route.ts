@@ -9,6 +9,7 @@ import {
   resolveEffectivePaylinkStatus,
 } from "@/lib/server/paylinkStore";
 import { startDirectPaylinkWatch } from "@/lib/server/paylinkDirectWatcher";
+import { toPublicAssetId } from "@/lib/server/upstreamAssets";
 import { createSwapOrder } from "@/lib/server/swapRouter";
 
 export const dynamic = "force-dynamic";
@@ -106,7 +107,7 @@ export async function POST(
     }
 
     // Same-asset & same-chain transfers use the tracked Direct On-Chain Watcher (0% fee, $0 gas)
-    if (originToken.assetId.toLowerCase() === paylink.receiveAssetId.toLowerCase()) {
+    if (originToken.assetId.toLowerCase() === toPublicAssetId(paylink.receiveAssetId).toLowerCase()) {
       let expectedAtomic = "0";
       let expectedFormatted = "0";
       if (paylink.amountMode === "FIXED") {

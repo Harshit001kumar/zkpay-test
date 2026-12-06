@@ -5,6 +5,7 @@ import { calculateTokenUsdValue } from "./priceService";
 import { getApiKeyById, listApiKeysForUser, findUserIdByWalletAddress } from "./apiKeysStore";
 import { buildOneClickHeaders } from "./rpcConfig";
 import { SWAP_ALLOWED_TOKENS } from "@/lib/constants";
+import { toPublicAssetId } from "./upstreamAssets";
 
 function escapeRegex(str: string): string {
   return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -96,8 +97,9 @@ function validateAddressForOption(
 }
 
 function resolveOrderAssetMeta(order: { fromAsset?: string; originAssetId?: string }): { symbol: string; decimals: number } {
+  const pubOriginId = toPublicAssetId(order.originAssetId || "").toLowerCase();
   const match = SWAP_ALLOWED_TOKENS.find(
-    (t) => t.assetId.toLowerCase() === (order.originAssetId || "").toLowerCase()
+    (t) => t.assetId.toLowerCase() === pubOriginId
   );
   if (match) {
     return { symbol: match.symbol.toUpperCase(), decimals: match.decimals };

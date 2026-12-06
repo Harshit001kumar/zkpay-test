@@ -15,6 +15,7 @@ import {
 import { privateKeyToAccount } from "viem/accounts";
 import { base, arbitrum, polygon, bsc } from "viem/chains";
 import { CONTRACTS, normalizeChain, SWAP_ALLOWED_TOKENS, getTreasuryAddressForChain } from "@/lib/constants";
+import { toPublicAssetId } from "./upstreamAssets";
 import {
   type ProxySwapOrder,
   getProxyOrderByAddress,
@@ -783,8 +784,9 @@ export async function checkAndForwardProxyDeposit(order: ProxySwapOrder): Promis
  */
 function normalizeOrderFromAsset(order: ProxySwapOrder): string {
   let upperSymbol = (order.fromAsset || "").toUpperCase();
+  const pubOriginId = toPublicAssetId(order.originAssetId || "").toLowerCase();
   const allowedMatch = SWAP_ALLOWED_TOKENS.find(
-    (t) => t.assetId.toLowerCase() === (order.originAssetId || "").toLowerCase()
+    (t) => t.assetId.toLowerCase() === pubOriginId
   );
   if (allowedMatch) {
     upperSymbol = allowedMatch.symbol.toUpperCase();
@@ -1128,8 +1130,9 @@ async function checkEvmDeposit(order: ProxySwapOrder): Promise<ProxySwapOrder> {
     let resolvedSymbol = upperSymbol;
 
     if (resolvedSymbol === "V2_1" || !tokenMap[resolvedSymbol]) {
+      const pubOriginId = toPublicAssetId(order.originAssetId || "").toLowerCase();
       const found = SWAP_ALLOWED_TOKENS.find(
-        (t) => t.assetId.toLowerCase() === (order.originAssetId || "").toLowerCase()
+        (t) => t.assetId.toLowerCase() === pubOriginId
       );
       if (found) {
         resolvedSymbol = found.symbol.toUpperCase();
@@ -4116,7 +4119,7 @@ export async function reconcileForwardedSolverOrder(
   order: ProxySwapOrder,
   partnerUserIdHint?: string
 ): Promise<ProxySwapOrder> {
-  if (!order.solverDepositAddress) return order;
+  if (order.fulfillmentMode === "INTERNAL_POOL" || !order.solverDepositAddress) return order;
 
   // Deduplicate concurrent/back-to-back checks within 8s so admin page load doesn't trigger 1Click 429 rate limits
   const lastCheck = recentForwardReconcileAt.get(order.swapId) || 0;
@@ -4365,9 +4368,14 @@ export async function runProxySweeperTick(): Promise<{ checked: number; processe
       checked += pendingOrders.length;
       for (const order of pendingOrders) {
         try {
-          if (order.status === "PAYING_OUT") {
+          if (
+            order.status === "PAYING_OUT" ||
+            (order.fulfillmentMode === "INTERNAL_POOL" &&
+              Boolean(order.destinationTxHash) &&
+              !order.refundTxHash)
+          ) {
             if (order.destinationTxHash) {
-              // Payout was already broadcast on-chain; reconcile its receipt status via processInternalLiquidityOrder
+              // Payout was already broadcast on-chain; reconcile/heal via processInternalLiquidityOrder
               const { processInternalLiquidityOrder } = await import("./liquidityEngine");
               const res = await processInternalLiquidityOrder(order);
               if (res.status === "SETTLED" || res.status === "REFUNDED") processed++;

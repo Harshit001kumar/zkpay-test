@@ -54,7 +54,7 @@ export function LiveIntentTicker3D() {
           <div className="flex items-center gap-2">
             <Activity className="w-4 h-4 text-primary" />
             <h3 className="text-xs font-semibold text-on-surface">
-              Live solver intent stream
+              Live cross-chain settlement stream
             </h3>
           </div>
           <span className="text-[11px] text-secondary bg-secondary/10 px-2.5 py-0.5 rounded-full border border-secondary/20 flex items-center gap-1.5">
