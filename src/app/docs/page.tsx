@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import { ENDPOINTS, Endpoint } from "./endpointsData";
+import { ENDPOINTS, Endpoint, SWAP_API_PROMPT } from "./endpointsData";
 
 export default function DocsPage() {
   const [selectedLang, setSelectedLang] = useState<"curl" | "js" | "python" | "telegram">("curl");
@@ -9,151 +9,6 @@ export default function DocsPage() {
   const [copied, setCopied] = useState<string | null>(null);
   const [promptCopied, setPromptCopied] = useState(false);
   const [promptExpanded, setPromptExpanded] = useState(false);
-
-  const SWAP_API_PROMPT = `# ZkPay Swap API — Integration Context for AI Agents (v2 USD Partner Ledger)
-
-You are helping a developer integrate or upgrade to ZkPay's cross-chain Swap API. This API enables non-custodial crypto-to-crypto swaps across 9 supported blockchains (Bitcoin, Ethereum, Base, Polygon, Solana, Arbitrum, BSC, Tron, Litecoin) with an automated 50/50 USD revenue share for partners.
-
-Base URL: https://zkpay.top
-Supported Chains: btc, eth, base, polygon, sol, arb, bsc, tron, ltc
-
-## Authentication (REQUIRED for Partner Fee Share)
-- Pass your API key via \`X-API-Key: zkpay_live_...\` header (or \`Authorization: Bearer zkpay_live_...\`) on \`/api/v1/swap/create\` and \`/api/v1/swap/quote\`.
-- Get your key at https://zkpay.top/partner (or Profile → Merchant & Bot API Keys)
-- Manage your swaps, USD fee credits, and crypto payouts at https://zkpay.top/partner
-
-## KEY FEATURES FOR PARTNERS
-1. **No \`feeRecipient\` Required**: You do not need to pass or manage per-chain \`feeRecipient\` addresses (e.g. separate Solana, Litecoin, and EVM wallets). Simply authenticate with your \`X-API-Key\` header and your 50% fee share is automatically attributed to your Partner account across all supported chains.
-2. **Single-Transfer Deposit**: Users send 100% of their deposit to a single deposit address (\`order.deposit.address\`). On-chain, 100% of the platform fee is swept in a single transfer to the ZkPay Treasury and the net amount is forwarded to solvers.
-3. **Live USD Fee Credit on Settlement**: As soon as the swap settles (\`status === "settled"\`), your 50% partner fee share is converted to USD at the live CoinGecko rate and credited to your Partner Portal balance. Background daemons track settlement automatically even if the client stops polling.
-4. **Flexible Crypto Withdrawals ($1.00 Minimum)**: Withdraw your USD balance anytime (minimum $1.00 USD) from https://zkpay.top/partner in **USDC (Base)**, **USDT (Polygon)**, **SOL (Solana)**, or **LTC (Litecoin)**.
-
-## Supported Chains for 50/50 Partner Fee Share
-- **Fee-Share Enabled Chains**: Base ('base' - ETH, USDC, USDT), Polygon ('polygon' - POL, USDT, USDC), Solana ('sol' - Native SOL), Litecoin ('ltc' - Native LTC), Arbitrum ('arb' - ETH), and BSC ('bsc' - BNB).
-  - Single-Transfer: Users send 100% of funds to ONE single deposit address (\`order.deposit.address\`).
-  - Stablecoins (Base/Polygon USDC & USDT): All fees and transfers are settled strictly out of the deposited token balance with zero native gas required from the user.
-- **0% Fee Direct Routes (High Gas Networks)**:
-  - Ethereum Mainnet ('eth'), Bitcoin ('btc'), Tron ('tron'), and non-native SPL/ERC-20 tokens route directly to solvers with 0% platform fee (\`isDirectRoute: true\`) to protect users from high network transaction costs.
-
-## Endpoints
-
-### 1. GET /api/v1/swap/tokens?chain={chain}
-Lists all supported tokens. Filter by chain: base, sol, eth, btc, tron, arb, bsc, ltc, polygon.
-Rate limit: 60 req/min (IP) · 300 req/min (API Key)
-
-Response:
-{
-  "success": true,
-  "count": 15,
-  "tokens": [
-    { "assetId": "zkp:sol:SOL", "symbol": "SOL", "name": "Solana", "blockchain": "sol", "decimals": 9 },
-    { "assetId": "zkp:base:USDC", "symbol": "USDC", "name": "USDC (Base)", "blockchain": "base", "decimals": 6 },
-    { "assetId": "zkp:btc:BTC", "symbol": "BTC", "name": "Bitcoin", "blockchain": "btc", "decimals": 8 }
-  ]
-}
-
-### 2. GET /api/v1/swap/quote?fromAsset={}&toAsset={}&amount={}&chain={}&destinationChain={}
-Preview swap pricing, 50/50 partner fee breakdown, and execution plan. Dry run — no funds committed. (Also accepts POST JSON.)
-Pass \`X-API-Key\` header so the quote reflects your 50/50 partner split.
-Rate limit: 30 req/min (IP) · 120 req/min (API Key)
-
-Query params:
-- fromAsset (required): Token symbol like "SOL", "ETH", "LTC", "USDC" or ZkPay assetId ("zkp:sol:SOL")
-- toAsset (optional): Destination token symbol like "USDC", "SOL" or assetId. Defaults to Base USDC if omitted.
-- amount (required): Integer string in ATOMIC UNITS (see conversion table below)
-- originChain / chain (optional): Source chain e.g. "sol", "base", "polygon", "ltc", "bsc", "eth", "btc", "tron"
-- destinationChain (optional): Target chain e.g. "base", "sol", "polygon". Defaults to Base if omitted.
-- totalFeeBps (optional): Total custom fee in bps (range: 170–500 bps, default 200 = 2.00%, split 50/50 between Partner and ZkPay).
-- slippageBps (optional): Slippage tolerance in bps (range: 10–500 bps, default 100 = 1.00%).
-
-Response:
-{
-  "success": true,
-  "quote": {
-    "quoteId": "q_1765019200000",
-    "swapType": "FLEX_INPUT",
-    "originAsset": "zkp:sol:SOL",
-    "destinationAsset": "zkp:base:USDC",
-    "totalAmountIn": "1000000000",
-    "netSwapAmount": "980000000",
-    "feeAmount": "20000000",
-    "amountIn": "980000000",
-    "amountInFormatted": "0.98",
-    "amountOut": "137200000",
-    "amountOutFormatted": "137.2",
-    "minAmountOut": "135828000",
-    "minAmountOutFormatted": "135.828",
-    "feeBreakdown": {
-      "isDirectRoute": false,
-      "totalCustomFeeBps": 200,
-      "feeAmount": "20000000",
-      "fixedFeeAmount": "0",
-      "zkpayFeeAmount": "10000000",
-      "partnerFeeAmount": "10000000",
-      "split": { "zkpayFeeBps": 100, "partnerFeeBps": 100, "partnerFeeRecipient": "0x...", "treasuryAddress": "..." }
-    },
-    "slippageBps": 100,
-    "timeEstimateSeconds": 45,
-    "expiresAt": "2026-12-06T11:22:00.000Z"
-  }
-}
-
-### 3. POST /api/v1/swap/create
-Generate a single-use deposit address and lock a quote for cross-chain execution.
-Rate limit: 20 req/min (IP) · 100 req/min (API Key)
-
-Request body:
-{
-  "fromAsset": "SOL",
-  "chain": "sol",
-  "toAsset": "USDC",
-  "destinationChain": "base",
-  "amount": "1000000000",
-  "recipient": "0x742d35Cc6634C0532925a3b844Bc454e4438f44e",
-  "refundTo": "7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU",
-  "totalFeeBps": 200,
-  "slippageBps": 100
-}
-
-### 4. GET /api/v1/swap/status?depositAddress={address}
-Poll real-time swap execution status.
-Rate limit: 60 req/min (IP) · 240 req/min (API Key)
-Statuses: pending → processing → settled | failed | refunded | expired
-
-Response:
-{
-  "success": true,
-  "depositAddress": "...",
-  "status": "settled",
-  "rawStatus": "SETTLED",
-  "depositedAmount": "1.0",
-  "settledAmount": "137.2",
-  "destinationTxHash": "0x...",
-  "destinationExplorerUrl": "https://basescan.org/tx/0x...",
-  "originTxHash": "...",
-  "updatedAt": "2026-12-06T11:10:00.000Z"
-}
-
-## CRITICAL: Atomic Units Conversion Table
-ALL amounts MUST be integer strings in atomic/base units. NEVER pass decimals like "0.01".
-
-| Asset | Chain            | Decimals | 1 Token (Atomic)     | ~$0.05 Minimum        |
-|-------|------------------|----------|----------------------|-----------------------|
-| SOL   | sol              | 9        | 1000000000           | 250000 (~0.00025 SOL) |
-| USDC  | base/eth/sol/arb | 6        | 1000000              | 50000 ($0.05 USDC)    |
-| USDT  | eth/sol/tron/pol | 6        | 1000000              | 50000 ($0.05 USDT)    |
-| BTC   | btc              | 8        | 100000000            | 50 (~0.0000005 BTC)   |
-| ETH   | eth/base/arb     | 18       | 1000000000000000000  | 20000000000000        |
-| BNB   | bsc              | 18       | 1000000000000000000  | 80000000000000        |
-| LTC   | ltc              | 8        | 100000000            | 50000 (~0.0005 LTC)   |
-| TRX   | tron             | 6        | 1000000              | 300000 (~0.3 TRX)     |
-
-## Webhook Events (Swap)
-If you provided a webhookUrl, you'll receive these events with HMAC SHA-256 signatures:
-- swap.deposit_detected — Deposit observed on origin chain
-- swap.settled — Swap fulfilled, tokens delivered to recipient
-- swap.failed — Swap could not be filled by solvers
-- swap.refunded — Deposit refunded to refundTo address`;
 
   const copyPrompt = () => {
     navigator.clipboard.writeText(SWAP_API_PROMPT);
@@ -232,7 +87,7 @@ If you provided a webhookUrl, you'll receive these events with HMAC SHA-256 sign
                 <div className="hidden sm:block w-px h-8 bg-white/10" />
                 <div className="flex flex-col gap-1">
                   <span className="font-label-caps text-[9px] text-on-surface-variant tracking-normal font-bold">SUPPORTED ASSETS</span>
-                  <span className="font-body-md font-medium text-on-surface">17 Curated Tokens</span>
+                  <span className="font-body-md font-medium text-on-surface">15 Curated Tokens</span>
                 </div>
                 <div className="hidden sm:block w-px h-8 bg-white/10" />
                 <div className="flex flex-col gap-1">
@@ -332,12 +187,28 @@ If you provided a webhookUrl, you'll receive these events with HMAC SHA-256 sign
                     <span className="material-symbols-outlined text-primary text-lg">swap_horiz</span>
                   </div>
                   <div>
-                    <h3 className="text-sm font-medium text-on-surface">Cross-Chain Swap API Master Prompt</h3>
-                    <p className="text-[11px] text-outline font-sans tabular-nums">9 blockchains, 17 tokens, 50/50 USD partner ledger, atomic units reference</p>
+                    <h3 className="text-sm font-medium text-on-surface">Cross-Chain Swap API Master Prompt &amp; Full Spec</h3>
+                    <p className="text-[11px] text-outline font-sans tabular-nums">8 active blockchains, 15 tokens, full quote/create/status schemas &amp; atomic units</p>
                   </div>
                 </div>
 
-                <div className="flex items-center gap-3">
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <a
+                    href="/api/v1/swap?format=text"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="px-3.5 py-2.5 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-[10px] font-label-caps text-on-surface-variant hover:text-white tracking-normal transition-colors"
+                  >
+                    RAW TEXT SPEC ↗
+                  </a>
+                  <a
+                    href="/api/v1/swap"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="px-3.5 py-2.5 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-[10px] font-label-caps text-on-surface-variant hover:text-white tracking-normal transition-colors"
+                  >
+                    JSON SCHEMA ↗
+                  </a>
                   <button
                     onClick={() => setPromptExpanded(!promptExpanded)}
                     className="px-4 py-2.5 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-[10px] font-label-caps text-on-surface-variant tracking-normal transition-colors"
@@ -360,11 +231,17 @@ If you provided a webhookUrl, you'll receive these events with HMAC SHA-256 sign
                 </div>
               </div>
 
-              {promptExpanded && (
-                <div className="rounded-xl bg-surface-container-lowest border border-white/10 p-4 font-sans tabular-nums text-[10px] text-primary max-h-[360px] overflow-y-auto">
-                  <pre className="whitespace-pre-wrap leading-relaxed">{SWAP_API_PROMPT}</pre>
-                </div>
-              )}
+              <div
+                className={
+                  promptExpanded
+                    ? "rounded-xl bg-surface-container-lowest border border-white/10 p-4 font-sans tabular-nums text-[10px] text-primary max-h-[420px] overflow-y-auto"
+                    : "sr-only"
+                }
+              >
+                <pre id="zkpay-swap-api-spec" className="whitespace-pre-wrap leading-relaxed">
+                  {SWAP_API_PROMPT}
+                </pre>
+              </div>
             </div>
           </div>
         </section>
@@ -411,16 +288,16 @@ If you provided a webhookUrl, you'll receive these events with HMAC SHA-256 sign
                   </tr>
                   <tr className="border-b border-white/5">
                     <td className="py-3 pr-4 text-primary font-medium pl-3">Your Partner Share (50%)</td>
-                    <td className="py-3 pr-4 font-sans tabular-nums text-primary">50</td>
-                    <td className="py-3 pr-4 text-primary">0.50%</td>
-                    <td className="py-3 pr-4 font-sans tabular-nums text-primary">$5.00</td>
+                    <td className="py-3 pr-4 font-sans tabular-nums text-primary">100</td>
+                    <td className="py-3 pr-4 text-primary">1.00%</td>
+                    <td className="py-3 pr-4 font-sans tabular-nums text-primary">$10.00</td>
                     <td className="py-3 text-primary">Credited in USD at live CoinGecko rate upon swap settlement ($1.00 min withdrawal)</td>
                   </tr>
                   <tr className="border-b border-white/5">
                     <td className="py-3 pr-4 pl-3">ZkPay Treasury Share (50%)</td>
-                    <td className="py-3 pr-4 font-sans tabular-nums">50</td>
-                    <td className="py-3 pr-4">0.50%</td>
-                    <td className="py-3 pr-4 font-sans tabular-nums">$5.00</td>
+                    <td className="py-3 pr-4 font-sans tabular-nums">100</td>
+                    <td className="py-3 pr-4">1.00%</td>
+                    <td className="py-3 pr-4 font-sans tabular-nums">$10.00</td>
                     <td className="py-3 text-outline">Swept on-chain in origin token → ZkPay Treasury</td>
                   </tr>
                   <tr className="border-b border-white/5">
@@ -433,8 +310,8 @@ If you provided a webhookUrl, you'll receive these events with HMAC SHA-256 sign
                   <tr className="bg-white/5 font-medium">
                     <td className="py-3 pr-4 pl-3">Net User Receives</td>
                     <td className="py-3 pr-4 font-sans tabular-nums">N/A</td>
-                    <td className="py-3 pr-4">98.75%</td>
-                    <td className="py-3 pr-4 font-sans tabular-nums">$987.50</td>
+                    <td className="py-3 pr-4">97.75%</td>
+                    <td className="py-3 pr-4 font-sans tabular-nums">$977.50</td>
                     <td className="py-3">User Destination Recipient Wallet</td>
                   </tr>
                   <tr className="bg-white/[0.03]">
@@ -466,7 +343,7 @@ If you provided a webhookUrl, you'll receive these events with HMAC SHA-256 sign
               </div>
               <div className="bg-black/30 rounded-xl p-5 border border-white/5 space-y-2">
                 <span className="font-label-caps text-[9px] text-primary tracking-normal font-bold">CUSTOMIZABLE BPS</span>
-                <p className="text-sm font-medium text-on-surface">20 to 450 bps (0.20% – 4.50%)</p>
+                <p className="text-sm font-medium text-on-surface">170 to 450 bps (1.70% – 4.50%)</p>
                 <p className="text-xs text-outline">Default 200 bps (2.00%), split 50/50 with partner</p>
               </div>
             </div>
@@ -576,7 +453,7 @@ If you provided a webhookUrl, you'll receive these events with HMAC SHA-256 sign
                         : "bg-primary text-surface font-bold"
                     }`}
                   >
-                    {ep.method}
+                    {ep.alsoAcceptsMethod ? `${ep.method} / ${ep.alsoAcceptsMethod}` : ep.method}
                   </span>
                   <span className="text-xs font-sans tabular-nums text-on-surface truncate">{ep.path.split("?")[0]}</span>
                 </div>
@@ -612,7 +489,9 @@ If you provided a webhookUrl, you'll receive these events with HMAC SHA-256 sign
                       : "bg-primary text-surface font-bold"
                   }`}
                 >
-                  {endpoint.method}
+                  {endpoint.alsoAcceptsMethod
+                    ? `${endpoint.method} / ${endpoint.alsoAcceptsMethod}`
+                    : endpoint.method}
                 </span>
                 <span className="text-sm md:text-base font-sans tabular-nums text-on-surface font-semibold truncate">
                   https://zkpay.top{endpoint.path}
@@ -753,6 +632,54 @@ If you provided a webhookUrl, you'll receive these events with HMAC SHA-256 sign
                   <pre>{JSON.stringify(endpoint.response, null, 2)}</pre>
                 </div>
               </div>
+
+              {/* Response Fields Schema Table */}
+              {endpoint.responseFields && endpoint.responseFields.length > 0 && (
+                <div className="mt-8">
+                  <div className="flex items-center gap-2 mb-3">
+                    <span className="font-label-caps text-[10px] text-primary tracking-normal font-bold">
+                      RESPONSE FIELDS SCHEMA
+                    </span>
+                    <span className="text-[9px] font-sans tabular-nums text-outline bg-white/5 px-2 py-0.5 rounded border border-white/10">
+                      {endpoint.responseFields.length} fields
+                    </span>
+                  </div>
+                  <div className="overflow-x-auto rounded-xl border border-white/10 bg-black/40">
+                    <table className="w-full text-left font-sans tabular-nums text-xs border-collapse">
+                      <thead>
+                        <tr className="border-b border-white/10 text-outline text-[10px] tracking-normal bg-white/[0.02]">
+                          <th className="py-2.5 px-4 font-bold">Field</th>
+                          <th className="py-2.5 px-3 font-bold">Type</th>
+                          <th className="py-2.5 px-4 font-bold">Description</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-white/5 text-on-surface-variant">
+                        {endpoint.responseFields.map((rf) => (
+                          <tr key={rf.field} className="hover:bg-white/[0.02] transition-colors">
+                            <td className="py-2.5 px-4 text-white font-bold">{rf.field}</td>
+                            <td className="py-2.5 px-3 text-primary text-[11px]">{rf.type}</td>
+                            <td className="py-2.5 px-4 text-xs font-sans text-on-surface-variant leading-relaxed">
+                              {rf.description}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
+
+              {/* Error Response Schema */}
+              {endpoint.errorResponse && (
+                <div className="mt-8">
+                  <span className="font-label-caps text-[9px] text-on-surface-variant tracking-normal font-bold block mb-3">
+                    SAMPLE ERROR RESPONSE (4XX / 5XX)
+                  </span>
+                  <div className="rounded-xl bg-surface-container-lowest border border-white/10 p-5 font-sans tabular-nums text-xs text-on-surface-variant overflow-x-auto">
+                    <pre>{JSON.stringify(endpoint.errorResponse, null, 2)}</pre>
+                  </div>
+                </div>
+              )}
             </div>
 
             {/* Webhook HMAC Security & Event Schema Section */}
