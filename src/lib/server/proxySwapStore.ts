@@ -67,6 +67,7 @@ export interface ProxySwapOrder {
   payoutStartedAt?: number;
   error?: string;
   feeNote?: string; // Why a fee output was skipped / rolled into the solver transfer (audit trail)
+  detectedAt?: number; // First timestamp deposit was observed on-chain (used for pruned-RPC finality fallback)
   lastAttemptAt?: number; // Timestamp of last forward sweep attempt (used for cooldown backoff)
   // Partner attribution (used by the /partner dashboard)
   apiKeyId?: string | null; // API key that created this order
@@ -319,10 +320,10 @@ export async function getPendingProxyOrders(): Promise<ProxySwapOrder[]> {
         collection
           .find({
             status: { $in: ["PENDING_DEPOSIT", "DETECTED"] },
-            expiresAt: { $lt: activeCutoff, $gt: Date.now() - 24 * 60 * 60 * 1000 },
+            expiresAt: { $lt: activeCutoff, $gt: Date.now() - 72 * 60 * 60 * 1000 },
           })
-          .sort({ createdAt: -1 })
-          .limit(15)
+          .sort({ lastAttemptAt: 1, createdAt: 1 })
+          .limit(40)
           .toArray(),
       ]);
 
@@ -476,8 +477,9 @@ export async function updateProxySwapOrder(
     return getProxyOrderBySwapId(clean);
   }
 
+  const isStatusChange = typeof setFields.status === "string";
   const isDowngradeAttempt =
-    typeof setFields.status === "string" && NON_TERMINAL_DOWNGRADE_STATUSES.has(setFields.status);
+    isStatusChange && NON_TERMINAL_DOWNGRADE_STATUSES.has(setFields.status);
 
   try {
     const db = await getMongoDb();
@@ -490,24 +492,35 @@ export async function updateProxySwapOrder(
           { proxyDepositAddress: clean.toLowerCase() },
         ],
       };
-      const filter = isDowngradeAttempt
-        ? {
-            $and: [
-              baseMatch,
-              { status: { $nin: ["SETTLED", "REFUNDED", "RECOVERED"] } },
-              {
-                $nor: [
-                  {
-                    fulfillmentMode: "INTERNAL_POOL",
-                    destinationTxHash: { $exists: true, $nin: [null, ""] },
-                  },
-                ],
-              },
-            ],
-          }
-        : setFields.error && !setFields.status
-        ? { $and: [baseMatch, { status: { $ne: "SETTLED" } }] }
-        : baseMatch;
+      const terminalLockClauses: any[] = [];
+      if (isStatusChange) {
+        if (setFields.status !== "SETTLED" && setFields.status !== "RECOVERED") {
+          terminalLockClauses.push({ status: { $ne: "SETTLED" } });
+        }
+        if (setFields.status !== "REFUNDED" && setFields.status !== "RECOVERED") {
+          terminalLockClauses.push({ status: { $ne: "REFUNDED" } });
+        }
+        if (setFields.status !== "RECOVERED") {
+          terminalLockClauses.push({ status: { $ne: "RECOVERED" } });
+        }
+      }
+      if (isDowngradeAttempt) {
+        terminalLockClauses.push({
+          $nor: [
+            {
+              fulfillmentMode: "INTERNAL_POOL",
+              destinationTxHash: { $exists: true, $nin: [null, ""] },
+            },
+          ],
+        });
+      }
+      if (setFields.error && !isStatusChange) {
+        terminalLockClauses.push({ status: { $ne: "SETTLED" } });
+      }
+      const filter =
+        terminalLockClauses.length > 0
+          ? { $and: [baseMatch, ...terminalLockClauses] }
+          : baseMatch;
 
       const res = await collection.findOneAndUpdate(filter as any, updateOp, {
         returnDocument: "after",
@@ -520,7 +533,7 @@ export async function updateProxySwapOrder(
         ordersByAddress.set(updatedDoc.proxyDepositAddress, updatedDoc);
         return updatedDoc;
       }
-      if (isDowngradeAttempt || (setFields.error && !setFields.status)) {
+      if (terminalLockClauses.length > 0) {
         const protectedDoc = await collection.findOne(baseMatch as any);
         if (protectedDoc) {
           ordersBySwapId.set(protectedDoc.swapId, protectedDoc);
@@ -542,16 +555,23 @@ export async function updateProxySwapOrder(
     ordersByAddress.get(clean);
   if (!existing) return null;
 
+  if (isStatusChange) {
+    if (
+      (existing.status === "SETTLED" && setFields.status !== "SETTLED" && setFields.status !== "RECOVERED") ||
+      (existing.status === "REFUNDED" && setFields.status !== "REFUNDED" && setFields.status !== "RECOVERED") ||
+      (existing.status === "RECOVERED" && setFields.status !== "RECOVERED")
+    ) {
+      return existing;
+    }
+  }
   if (
     isDowngradeAttempt &&
-    (existing.status === "SETTLED" ||
-      existing.status === "REFUNDED" ||
-      existing.status === "RECOVERED" ||
-      (existing.fulfillmentMode === "INTERNAL_POOL" && Boolean(existing.destinationTxHash)))
+    existing.fulfillmentMode === "INTERNAL_POOL" &&
+    Boolean(existing.destinationTxHash)
   ) {
     return existing;
   }
-  if (setFields.error && !setFields.status && existing.status === "SETTLED") {
+  if (setFields.error && !isStatusChange && existing.status === "SETTLED") {
     return existing;
   }
 
@@ -601,7 +621,14 @@ export async function claimOrderForPayout(swapId: string): Promise<ProxySwapOrde
         {
           swapId: clean,
           status: { $in: ["PENDING_DEPOSIT", "DETECTED"] },
-          expiresAt: { $gt: now },
+          $or: [
+            { expiresAt: { $gt: now } },
+            {
+              status: "DETECTED",
+              detectedAt: { $exists: true },
+              expiresAt: { $gt: now - 120_000 },
+            },
+          ],
         } as any,
         {
           $set: {
@@ -629,10 +656,18 @@ export async function claimOrderForPayout(swapId: string): Promise<ProxySwapOrde
 
   await hydrateCache();
   const existing = ordersBySwapId.get(clean);
+  const effectiveDeadline =
+    existing &&
+    existing.status === "DETECTED" &&
+    existing.detectedAt &&
+    existing.expiresAt &&
+    existing.detectedAt <= existing.expiresAt
+      ? existing.expiresAt + 120_000
+      : existing?.expiresAt;
   if (
     !existing ||
     (existing.status !== "PENDING_DEPOSIT" && existing.status !== "DETECTED") ||
-    (existing.expiresAt && existing.expiresAt <= now)
+    (effectiveDeadline && effectiveDeadline <= now)
   ) {
     return null;
   }

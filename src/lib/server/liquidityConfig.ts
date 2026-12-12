@@ -24,8 +24,8 @@ export const POOL_SUPPORTED_ASSETS: Record<PoolAssetDefinition["assetKey"], Pool
     assetId: "zkp:ltc:LTC",
     decimals: 8,
     defaultMinReserveHuman: "0.001",
-    explorerAddressPrefix: "https://litecoinspace.org/address/",
-    explorerTxPrefix: "https://litecoinspace.org/tx/",
+    explorerAddressPrefix: "https://blockchair.com/litecoin/address/",
+    explorerTxPrefix: "https://blockchair.com/litecoin/transaction/",
   },
   "sol:SOL": {
     assetKey: "sol:SOL",

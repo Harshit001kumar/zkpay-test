@@ -2163,7 +2163,7 @@ export default function AdminPage() {
                               if (c.includes("poly") || c.includes("matic")) explorerUrl = `https://polygonscan.com/tx/${p.txHash}`;
                               else if (c.includes("base")) explorerUrl = `https://basescan.org/tx/${p.txHash}`;
                               else if (c.includes("sol")) explorerUrl = `https://solscan.io/tx/${p.txHash}`;
-                              else if (c.includes("ltc") || c.includes("lite")) explorerUrl = `https://litecoinspace.org/tx/${p.txHash}`;
+                              else if (c.includes("ltc") || c.includes("lite")) explorerUrl = `https://blockchair.com/litecoin/transaction/${p.txHash}`;
                               else explorerUrl = `https://basescan.org/tx/${p.txHash}`;
                             }
 

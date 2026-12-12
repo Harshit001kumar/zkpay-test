@@ -5,6 +5,7 @@ import { getMongoDb } from "./mongodb";
 import {
   getResilientPublicClientForChain,
   fetchResilientSolanaRpc,
+  getNowNodesApiKey,
 } from "./rpcConfig";
 import type { PaylinkRecord } from "./paylinkStore";
 import { toPublicAssetId } from "./upstreamAssets";
@@ -95,7 +96,7 @@ export function getDirectExplorerTxUrl(chain: string, txHash: string): string {
   const c = normalizeChain(chain) || chain.toLowerCase();
   const h = (txHash || "").trim();
   if (c === "sol") return `https://solscan.io/tx/${h}`;
-  if (c === "ltc") return `https://litecoinspace.org/tx/${h}`;
+  if (c === "ltc") return `https://blockchair.com/litecoin/transaction/${h}`;
   if (c === "btc") return `https://mempool.space/tx/${h}`;
   if (c === "tron") return `https://tronscan.org/#/transaction/${h}`;
   if (c === "polygon") return `https://polygonscan.com/tx/${h}`;
@@ -410,6 +411,53 @@ async function detectUtxoTransfer(watch: PaylinkDirectWatch): Promise<{
   confirmed: boolean;
   confirmations?: number;
 } | null> {
+  const targetLower = watch.recipientAddress.toLowerCase();
+  const expected = BigInt(watch.expectedAmountAtomic || "0");
+  const nowNodesKey = getNowNodesApiKey();
+
+  // Primary authenticated Blockbook lookup (ltcbook.nownodes.io / btcbook.nownodes.io) when NOWNODES_API_KEY is configured
+  if (nowNodesKey) {
+    try {
+      const bookHost = watch.chain === "btc" ? "https://btcbook.nownodes.io" : "https://ltcbook.nownodes.io";
+      const bbRes = await fetch(
+        `${bookHost}/api/v2/address/${encodeURIComponent(watch.recipientAddress)}?details=txs&pageSize=15`,
+        {
+          headers: { Accept: "application/json", "api-key": nowNodesKey },
+          signal: AbortSignal.timeout(6000),
+        }
+      );
+      if (bbRes.ok) {
+        const bbData = await bbRes.json();
+        if (Array.isArray(bbData?.transactions)) {
+          for (const tx of bbData.transactions) {
+            const confs = Number(tx?.confirmations || 0);
+            const isConf = confs >= 1;
+            const blockTimeMs = Number(tx?.blockTime || 0) * 1000;
+            if (isConf && blockTimeMs > 0 && blockTimeMs < watch.startedAt) continue;
+            let received = 0n;
+            for (const vout of tx?.vout || []) {
+              const addrs: string[] = Array.isArray(vout?.addresses) ? vout.addresses : [];
+              const match = addrs.some((addr) =>
+                addr.toLowerCase().startsWith("ltc1") || addr.toLowerCase().startsWith("bc1")
+                  ? addr.toLowerCase() === targetLower
+                  : addr === watch.recipientAddress
+              );
+              if (match) received += BigInt(vout?.value || "0");
+            }
+            if (!isDirectAmountSufficient(received, expected)) continue;
+            const txid = String(tx?.txid || "");
+            if (!txid) continue;
+            if (await isTxKeyClaimedElsewhere(buildClaimedTxKey(watch.chain, txid), watch.watchId)) {
+              continue;
+            }
+            return { txHash: txid, receivedAtomic: received, confirmed: isConf, confirmations: confs };
+          }
+          return null;
+        }
+      }
+    } catch {}
+  }
+
   const baseUrl =
     watch.chain === "btc" ? "https://mempool.space/api" : "https://litecoinspace.org/api";
   const res = await fetch(`${baseUrl}/address/${encodeURIComponent(watch.recipientAddress)}/txs`, {
@@ -418,9 +466,6 @@ async function detectUtxoTransfer(watch: PaylinkDirectWatch): Promise<{
   if (!res.ok) return null;
   const txs = (await res.json()) as any[];
   if (!Array.isArray(txs)) return null;
-
-  const targetLower = watch.recipientAddress.toLowerCase();
-  const expected = BigInt(watch.expectedAmountAtomic || "0");
 
   for (const tx of txs.slice(0, 15)) {
     const isConf = Boolean(tx?.status?.confirmed);
@@ -767,29 +812,64 @@ export async function verifyDirectPaylinkTxHash(
     }
 
     if (watch.chain === "ltc" || watch.chain === "btc") {
-      const baseUrl =
-        watch.chain === "btc" ? "https://mempool.space/api" : "https://litecoinspace.org/api";
-      const res = await fetch(`${baseUrl}/tx/${encodeURIComponent(txHash)}`, {
-        signal: AbortSignal.timeout(6000),
-      });
-      if (!res.ok) {
-        return { verified: false, error: "Transaction not found on explorer yet." };
+      const targetLower = watch.recipientAddress.toLowerCase();
+      const nowNodesKey = getNowNodesApiKey();
+      let isConf = false;
+      let blockTimeMs = 0;
+      let received = 0n;
+      let fetched = false;
+
+      if (nowNodesKey) {
+        try {
+          const bookHost = watch.chain === "btc" ? "https://btcbook.nownodes.io" : "https://ltcbook.nownodes.io";
+          const bbRes = await fetch(`${bookHost}/api/v2/tx/${encodeURIComponent(txHash)}`, {
+            headers: { Accept: "application/json", "api-key": nowNodesKey },
+            signal: AbortSignal.timeout(6000),
+          });
+          if (bbRes.ok) {
+            const bbTx = await bbRes.json();
+            if (bbTx?.txid) {
+              fetched = true;
+              isConf = Number(bbTx.confirmations || 0) >= 1;
+              blockTimeMs = Number(bbTx.blockTime || 0) * 1000;
+              for (const vout of bbTx?.vout || []) {
+                const addrs: string[] = Array.isArray(vout?.addresses) ? vout.addresses : [];
+                const match = addrs.some((addr) =>
+                  addr.toLowerCase().startsWith("ltc1") || addr.toLowerCase().startsWith("bc1")
+                    ? addr.toLowerCase() === targetLower
+                    : addr === watch.recipientAddress
+                );
+                if (match) received += BigInt(vout?.value || "0");
+              }
+            }
+          }
+        } catch {}
       }
-      const tx = await res.json();
-      const isConf = Boolean(tx?.status?.confirmed);
-      const blockTimeMs = Number(tx?.status?.block_time || 0) * 1000;
+
+      if (!fetched) {
+        const baseUrl =
+          watch.chain === "btc" ? "https://mempool.space/api" : "https://litecoinspace.org/api";
+        const res = await fetch(`${baseUrl}/tx/${encodeURIComponent(txHash)}`, {
+          signal: AbortSignal.timeout(6000),
+        });
+        if (!res.ok) {
+          return { verified: false, error: "Transaction not found on explorer yet." };
+        }
+        const tx = await res.json();
+        isConf = Boolean(tx?.status?.confirmed);
+        blockTimeMs = Number(tx?.status?.block_time || 0) * 1000;
+        for (const vout of tx?.vout || []) {
+          const addr = String(vout?.scriptpubkey_address || "");
+          const match =
+            addr.toLowerCase().startsWith("ltc1") || addr.toLowerCase().startsWith("bc1")
+              ? addr.toLowerCase() === targetLower
+              : addr === watch.recipientAddress;
+          if (match) received += BigInt(vout?.value || 0);
+        }
+      }
+
       if (isConf && blockTimeMs > 0 && blockTimeMs < minBlockTimeMs) {
         return { verified: false, error: "Transaction predates this invoice session." };
-      }
-      const targetLower = watch.recipientAddress.toLowerCase();
-      let received = 0n;
-      for (const vout of tx?.vout || []) {
-        const addr = String(vout?.scriptpubkey_address || "");
-        const match =
-          addr.toLowerCase().startsWith("ltc1") || addr.toLowerCase().startsWith("bc1")
-            ? addr.toLowerCase() === targetLower
-            : addr === watch.recipientAddress;
-        if (match) received += BigInt(vout?.value || 0);
       }
       if (!isDirectAmountSufficient(received, expected)) {
         return {

@@ -614,7 +614,13 @@ export async function processInternalLiquidityOrder(
   }
 
   // Expired orders must only go through the sweeper refund path (prevents payout + refund race).
-  if (order.expiresAt && Date.now() > order.expiresAt) {
+  // Deposits already DETECTED before expiresAt receive a 2-minute finality grace window (e.g. 64s Polygon Bor finality).
+  const hasPreExpiryDetection =
+    order.status === "DETECTED" &&
+    Boolean(order.detectedAt && order.expiresAt && order.detectedAt <= order.expiresAt);
+  const effectivePayoutDeadline =
+    order.expiresAt && hasPreExpiryDetection ? order.expiresAt + 120_000 : order.expiresAt;
+  if (effectivePayoutDeadline && Date.now() > effectivePayoutDeadline) {
     return order;
   }
 
@@ -685,56 +691,109 @@ export async function processInternalLiquidityOrder(
       }
       confirmedDepositAtomic = finalizedLamports;
     } else {
-      // polygon:USDT — require 32 block finality (~64s) to prevent Bor reorg drains
+      // polygon:USDT — require 32 block finality (~64s) to prevent Bor reorg drains.
+      // Read latest balance first so pruned/non-archive RPCs rejecting historical blockNumber never block detection.
       const publicClient = getResilientPublicClientForChain("polygon");
       const proxyAddress = getAddress(order.proxyDepositAddress as `0x${string}`);
+      const latestBal = (await publicClient.readContract({
+        address: originDef.tokenAddress!,
+        abi: ERC20_BALANCE_ABI,
+        functionName: "balanceOf",
+        args: [proxyAddress],
+      })) as bigint;
+
+      if (latestBal < minThreshold || latestBal <= 0n) {
+        return order;
+      }
+
+      const detectedAt = order.detectedAt || Date.now();
+      if (order.status === "PENDING_DEPOSIT" || !order.detectedAt) {
+        const updatedDetected = await updateProxySwapOrder(order.swapId, {
+          status: "DETECTED",
+          detectedAt,
+        }).catch(() => null);
+        order = updatedDetected || { ...order, status: "DETECTED", detectedAt };
+        if (order.paylinkId) {
+          import("./paylinkStore")
+            .then((m) => m.markPaylinkProcessing(order.paylinkId!, order.swapId))
+            .catch(() => {});
+        }
+      }
+
       const latestBlock = await publicClient.getBlockNumber();
       const safeBlock =
         latestBlock > POLYGON_FINALITY_CONFIRMATIONS
           ? latestBlock - POLYGON_FINALITY_CONFIRMATIONS
           : 0n;
 
-      const [latestBal, finalizedBal] = await Promise.all([
-        publicClient.readContract({
-          address: originDef.tokenAddress!,
-          abi: ERC20_BALANCE_ABI,
-          functionName: "balanceOf",
-          args: [proxyAddress],
-        }) as Promise<bigint>,
-        safeBlock > 0n
-          ? (publicClient.readContract({
+      let finalizedBal: bigint | null = null;
+      if (safeBlock > 0n) {
+        try {
+          finalizedBal = (await publicClient.readContract({
+            address: originDef.tokenAddress!,
+            abi: ERC20_BALANCE_ABI,
+            functionName: "balanceOf",
+            args: [proxyAddress],
+            blockNumber: safeBlock,
+          })) as bigint;
+        } catch {
+          // Pruned primary RPC — try secondary Polygon RPC at safeBlock
+          try {
+            const secondaryClient = getSecondaryPolygonPublicClient();
+            finalizedBal = (await secondaryClient.readContract({
               address: originDef.tokenAddress!,
               abi: ERC20_BALANCE_ABI,
               functionName: "balanceOf",
               args: [proxyAddress],
               blockNumber: safeBlock,
-            }) as Promise<bigint>)
-          : Promise.resolve(0n),
-      ]);
-
-      if (finalizedBal < minThreshold || finalizedBal <= 0n) {
-        if (latestBal >= minThreshold && order.status === "PENDING_DEPOSIT") {
-          const detected = await updateProxySwapOrder(order.swapId, { status: "DETECTED" });
-          if (order.paylinkId) {
-            import("./paylinkStore")
-              .then((m) => m.markPaylinkProcessing(order.paylinkId!, order.swapId))
-              .catch(() => {});
+            })) as bigint;
+          } catch {
+            finalizedBal = null;
           }
-          return detected || { ...order, status: "DETECTED" };
         }
-        return order;
       }
 
-      // Cross-check orders >= $50 USDT on an independent secondary Polygon RPC at the same finalized block
-      if (finalizedBal >= 50_000_000n) {
+      // If all RPCs reject historical blockNumber state, enforce equivalent 65s wall-clock finality + dual-RPC agreement
+      if (finalizedBal === null) {
+        if (Date.now() - detectedAt < 65_000) {
+          return { ...order, status: "DETECTED", detectedAt };
+        }
         const secondaryClient = getSecondaryPolygonPublicClient();
-        const secondaryBal = (await secondaryClient.readContract({
+        const secondaryLatest = (await secondaryClient.readContract({
           address: originDef.tokenAddress!,
           abi: ERC20_BALANCE_ABI,
           functionName: "balanceOf",
           args: [proxyAddress],
-          blockNumber: safeBlock,
         })) as bigint;
+        if (secondaryLatest < minThreshold) {
+          return { ...order, status: "DETECTED", detectedAt };
+        }
+        finalizedBal = latestBal < secondaryLatest ? latestBal : secondaryLatest;
+      }
+
+      if (finalizedBal < minThreshold || finalizedBal <= 0n) {
+        return { ...order, status: "DETECTED", detectedAt };
+      }
+
+      // Cross-check orders >= $50 USDT on an independent secondary Polygon RPC
+      if (finalizedBal >= 50_000_000n) {
+        const secondaryClient = getSecondaryPolygonPublicClient();
+        const secondaryBal = (await secondaryClient
+          .readContract({
+            address: originDef.tokenAddress!,
+            abi: ERC20_BALANCE_ABI,
+            functionName: "balanceOf",
+            args: [proxyAddress],
+            ...(safeBlock > 0n ? { blockNumber: safeBlock } : {}),
+          })
+          .catch(() =>
+            secondaryClient.readContract({
+              address: originDef.tokenAddress!,
+              abi: ERC20_BALANCE_ABI,
+              functionName: "balanceOf",
+              args: [proxyAddress],
+            })
+          )) as bigint;
         if (secondaryBal < minThreshold || secondaryBal < finalizedBal) {
           console.warn(
             `[LiquidityEngine] Polygon dual-RPC mismatch at block ${safeBlock} for ${order.swapId}: primary=${finalizedBal}, secondary=${secondaryBal}`
@@ -950,6 +1009,35 @@ export async function processInternalLiquidityOrder(
         error: `Payout broadcast (${payoutErr.txHash}) awaiting on-chain confirmation; auto-refund locked to prevent double-pay.`,
       });
       return pendingConfirmOrder || claimed;
+    }
+
+    // SECURITY GUARD 3B: Never auto-refund on a transient pre-broadcast API rate-limit / RPC / indexer hiccup
+    // while time remains before deadline — release PAYING_OUT -> DETECTED so the next tick retries payout cleanly.
+    const errMsg = String(payoutErr?.message || payoutErr || "");
+    const isTransientPreBroadcastErr =
+      !payoutErr?.broadcasted &&
+      /429|rate.?limit|timeout|timed out|unavailable|unable to fetch raw|indexer|network|fetch failed|econn|502|503|504|busy/i.test(
+        errMsg
+      );
+    const retryDeadline =
+      claimed.expiresAt && claimed.detectedAt && claimed.detectedAt <= claimed.expiresAt
+        ? claimed.expiresAt + 120_000
+        : claimed.expiresAt || 0;
+    const remainingMs = retryDeadline - Date.now();
+    if (isTransientPreBroadcastErr && remainingMs > 90_000) {
+      console.warn(
+        `[LiquidityEngine] Transient pre-broadcast payout error for ${claimed.swapId} (${Math.round(
+          remainingMs / 1000
+        )}s left); releasing PAYING_OUT -> DETECTED for automatic retry:`,
+        errMsg
+      );
+      const retryOrder = await updateProxySwapOrder(claimed.swapId, {
+        status: "DETECTED",
+        payoutStartedAt: undefined,
+        lastAttemptAt: Date.now(),
+        error: `Transient provider limit during payout (${errMsg.slice(0, 110)}); retrying automatically...`,
+      });
+      return retryOrder || { ...claimed, status: "DETECTED" };
     }
 
     console.error(

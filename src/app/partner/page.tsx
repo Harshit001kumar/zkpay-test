@@ -222,7 +222,7 @@ export default function PartnerDashboard() {
     if (c.includes("poly") || c.includes("matic")) return `https://polygonscan.com/tx/${txHash}`;
     if (c.includes("base")) return `https://basescan.org/tx/${txHash}`;
     if (c.includes("sol")) return `https://solscan.io/tx/${txHash}`;
-    if (c.includes("ltc") || c.includes("lite")) return `https://litecoinspace.org/tx/${txHash}`;
+    if (c.includes("ltc") || c.includes("lite")) return `https://blockchair.com/litecoin/transaction/${txHash}`;
     return `https://basescan.org/tx/${txHash}`;
   };
 

@@ -76,7 +76,7 @@ function getExplorerUrl(chain: string, txHash?: string | null): string | null {
   if (!txHash) return null;
   const c = (chain || "").toLowerCase();
   if (c === "sol") return `https://solscan.io/tx/${txHash}`;
-  if (c === "ltc") return `https://litecoinspace.org/tx/${txHash}`;
+  if (c === "ltc") return `https://blockchair.com/litecoin/transaction/${txHash}`;
   if (c === "polygon") return `https://polygonscan.com/tx/${txHash}`;
   if (c === "arb") return `https://arbiscan.io/tx/${txHash}`;
   if (c === "bsc") return `https://bscscan.com/tx/${txHash}`;

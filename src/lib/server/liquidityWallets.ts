@@ -18,6 +18,7 @@ import {
 } from "./rpcConfig";
 import {
   getLtcBalanceAndUtxos,
+  isLtcTxConfirmed,
   parseLtcPrivateKeyHex,
   deriveLtcAddressFromPrivKey,
   sendLtcFromLiquidityWallet,
@@ -645,16 +646,10 @@ export async function verifyLiquidityPayoutOnChain(
     }
   }
 
-  // ltc:LTC — require explicit block confirmation
-  try {
-    const res = await fetch(`https://litecoinspace.org/api/tx/${cleanHash}`, {
-      signal: AbortSignal.timeout(4000),
-    });
-    if (res.ok) {
-      const data = await res.json();
-      if (data?.status?.confirmed === true) return "confirmed";
-    }
-  } catch {}
+  // ltc:LTC — require explicit block confirmation across multi-provider LTC cascade
+  if (await isLtcTxConfirmed(cleanHash)) {
+    return "confirmed";
+  }
   return "pending";
 }
 

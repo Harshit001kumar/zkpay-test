@@ -178,6 +178,25 @@ export async function notifyNearIntentsDepositSubmit(
 }
 
 /**
+ * Returns legacy gasPrice overrides for chains (Polygon, BSC) whose validators reject
+ * default EIP-1559 tips below network minimums (e.g. Polygon 25-30 gwei tip floor).
+ */
+async function getChainRelayerTxOverrides(
+  chainKey: string,
+  publicClient: any
+): Promise<{ type: "legacy"; gasPrice: bigint } | Record<string, never>> {
+  if (chainKey !== "polygon" && chainKey !== "bsc") return {};
+  const minFloor = chainKey === "polygon" ? 35_000_000_000n : BSC_MIN_GAS_PRICE;
+  const fallbackGas = chainKey === "polygon" ? 45_000_000_000n : BSC_FALLBACK_GAS_PRICE;
+  const liveGas = (await publicClient.getGasPrice().catch(() => fallbackGas)) as bigint;
+  const boosted = (liveGas * 125n) / 100n;
+  return {
+    type: "legacy" as const,
+    gasPrice: boosted > minFloor ? boosted : minFloor,
+  };
+}
+
+/**
  * Signs an EIP-3009 transferWithAuthorization and has the relayer submit it.
  * The proxy wallet signs off-chain (no gas needed), the relayer pays all gas.
  */
@@ -238,12 +257,14 @@ async function executeGaslessUsdcTransfer(params: {
 
   // Relayer on THIS chain submits the authorization (relayer pays gas)
   const relayer = getRelayerWalletClientForChain(chainKey);
+  const relayerTxOverrides = await getChainRelayerTxOverrides(chainKey, publicClient);
   const txHash = await relayer.writeContract({
     account: relayer.account,
     address: tokenAddress,
     abi: EIP3009_ABI,
     functionName: "transferWithAuthorization",
     args: [proxyAccount.address, to, value, validAfter, validBefore, nonce, v, r, s],
+    ...relayerTxOverrides,
   });
 
   return txHash;
@@ -348,12 +369,14 @@ async function executeBundledGaslessUsdcTransfers(params: {
   // Submit via Multicall3 using the Relayer
   const relayer = getRelayerWalletClientForChain(chainKey);
   try {
+    const relayerTxOverrides = await getChainRelayerTxOverrides(chainKey, publicClient);
     const txHash = await relayer.writeContract({
       account: relayer.account,
       address: MULTICALL3_ADDRESS,
       abi: MULTICALL3_ABI,
       functionName: "aggregate3",
       args: [calls],
+      ...relayerTxOverrides,
     });
     console.log(`[ProxyForwarder] ✓ Atomic Multicall3 bundled ${calls.length} USDC transfers in 1 tx: ${txHash}`);
     return { txHash, feeConfirmed: validOutputs.length > 1 };
@@ -538,12 +561,14 @@ export async function sendResilientErc20Transfer(params: {
       if (targetBal > nativeBal) {
         const topUpAmount = targetBal - nativeBal;
         assertSafeRelayerGasAdvance(chainKey, effectiveGasPrice, topUpAmount);
+        const relayerTxOverrides = await getChainRelayerTxOverrides(chainKey, publicClient);
         const fundTx = await relayer.sendTransaction({
           account: relayer.account,
           to: proxyAccount.address,
           value: topUpAmount,
+          ...relayerTxOverrides,
         });
-        await publicClient.waitForTransactionReceipt({ hash: fundTx }).catch(() => {});
+        await publicClient.waitForTransactionReceipt({ hash: fundTx, timeout: 35_000 }).catch(() => {});
         await new Promise((r) => setTimeout(r, 2000));
         nativeBal = (await publicClient.getBalance({ address: proxyAccount.address }).catch(() => nativeBal + topUpAmount)) as bigint;
         console.log(`[ProxyForwarder] ✓ Pre-flight gas top-up (${formatUnits(topUpAmount, 18)}) to ${proxyAccount.address}: ${fundTx}`);
@@ -1517,16 +1542,17 @@ async function checkEvmDeposit(order: ProxySwapOrder): Promise<ProxySwapOrder> {
         throw new Error(`Relayer gas empty on ${chainKey.toUpperCase()}: needs ${advanceAmount} ${nativeSym}.`);
       }
 
-      await updateProxySwapOrder(order.swapId, {
-        relayerGasAdvanceCount: (claimedFwd.relayerGasAdvanceCount || 0) + 1,
-      }).catch(() => {});
-
+      const relayerTxOverrides = await getChainRelayerTxOverrides(chainKey, publicClient);
       const fundTx = await relayer.sendTransaction({
         account: relayer.account,
         to: proxyAddress,
         value: advanceAmount,
+        ...relayerTxOverrides,
       });
-      await publicClient.waitForTransactionReceipt({ hash: fundTx });
+      await updateProxySwapOrder(order.swapId, {
+        relayerGasAdvanceCount: (claimedFwd.relayerGasAdvanceCount || 0) + 1,
+      }).catch(() => {});
+      await publicClient.waitForTransactionReceipt({ hash: fundTx, timeout: 35_000 });
       console.log(`[ProxyForwarder] ✓ Live ${nativeSym} gas advance to proxy ${proxyAddress}: ${fundTx}`);
     }
 
@@ -2388,7 +2414,7 @@ export interface ProxyBalanceReport {
 export function getExplorerTxUrl(chain: string, txHash: string): string {
   const c = normalizeChain(chain);
   if (c === "sol") return `https://solscan.io/tx/${txHash}`;
-  if (c === "ltc") return `https://litecoinspace.org/tx/${txHash}`;
+  if (c === "ltc") return `https://blockchair.com/litecoin/transaction/${txHash}`;
   if (c === "polygon") return `https://polygonscan.com/tx/${txHash}`;
   if (c === "arb") return `https://arbiscan.io/tx/${txHash}`;
   if (c === "bsc") return `https://bscscan.com/tx/${txHash}`;
@@ -3372,12 +3398,14 @@ export async function recoverProxyDeposit(
         try {
           const relayer = getRelayerWalletClientForChain(normChain);
           const advanceAmount = targetGas - ethBalance;
+          const relayerTxOverrides = await getChainRelayerTxOverrides(normChain, publicClient);
           const fundTx = await relayer.sendTransaction({
             account: relayer.account,
             to: proxyAccount.address,
             value: advanceAmount,
+            ...relayerTxOverrides,
           });
-          await publicClient.waitForTransactionReceipt({ hash: fundTx });
+          await publicClient.waitForTransactionReceipt({ hash: fundTx, timeout: 35_000 });
           await new Promise((r) => setTimeout(r, 2500));
         } catch (fundErr) {
           console.warn("[Recover] Optional gas advance warning during fee sweep:", fundErr);
@@ -3625,12 +3653,14 @@ export async function recoverProxyDeposit(
         assertSafeRelayerGasAdvance(normChain, maxFee, advanceAmount);
 
         if (relayerBal > advanceAmount * 2n) {
+          const relayerTxOverrides = await getChainRelayerTxOverrides(normChain, publicClient);
           const fundTx = await relayer.sendTransaction({
             account: relayer.account,
             to: proxyAccount.address,
             value: advanceAmount,
+            ...relayerTxOverrides,
           });
-          await publicClient.waitForTransactionReceipt({ hash: fundTx });
+          await publicClient.waitForTransactionReceipt({ hash: fundTx, timeout: 35_000 });
           console.log(`[Recover] ✓ Gas advance to proxy ${proxyAccount.address} on ${normChain}: ${fundTx}`);
           // 2.5s propagation sleep to ensure Bor RPC nodes have updated proxy balance
           await new Promise((r) => setTimeout(r, 2500));
@@ -4086,10 +4116,10 @@ const SAFE_EXPLORER_HOSTS = new Set([
   "solana.fm",
   "litecoinspace.org",
   "blockchair.com",
+  "chain.so",
+  "sochain.com",
   "tronscan.org",
   "mempool.space",
-  "nearblocks.io",
-  "explorer.near-intents.org",
 ]);
 
 function sanitizeSolverExplorerUrl(rawUrl: unknown): string | undefined {
@@ -4404,7 +4434,14 @@ export async function runProxySweeperTick(): Promise<{ checked: number; processe
             continue;
           }
 
-          const isExpired = Date.now() > order.expiresAt + 60_000;
+          const effectiveOrderExpiry =
+            order.status === "DETECTED" &&
+            order.detectedAt &&
+            order.expiresAt &&
+            order.detectedAt <= order.expiresAt
+              ? order.expiresAt + 120_000
+              : order.expiresAt;
+          const isExpired = Date.now() > effectiveOrderExpiry + 60_000;
 
           if (isExpired) {
             // Back off checks for expired orders and stuck REFUND_PENDING orders to save RPC/Mongo bandwidth

@@ -79,7 +79,7 @@ function getTxExplorerUrl(chain: string, txHash?: string | null): string | null 
   if (!txHash) return null;
   const c = (chain || "").toLowerCase();
   if (c.includes("sol")) return `https://solscan.io/tx/${txHash}`;
-  if (c.includes("ltc") || c.includes("lite")) return `https://litecoinspace.org/tx/${txHash}`;
+  if (c.includes("ltc") || c.includes("lite")) return `https://blockchair.com/litecoin/transaction/${txHash}`;
   if (c.includes("poly") || c.includes("matic")) return `https://polygonscan.com/tx/${txHash}`;
   if (c.includes("arb")) return `https://arbiscan.io/tx/${txHash}`;
   if (c.includes("bsc") || c.includes("bnb")) return `https://bscscan.com/tx/${txHash}`;
@@ -194,7 +194,7 @@ async function fetchLiveTreasuryHoldings(prices: Record<string, number>) {
           address: ltcTreasury,
           balanceFormatted: ltcNum.toFixed(6).replace(/\.?0+$/, "") || "0",
           usdValue: Math.round(ltcUsd * 10000) / 10000,
-          explorerUrl: `https://litecoinspace.org/address/${ltcTreasury}`,
+          explorerUrl: `https://blockchair.com/litecoin/address/${ltcTreasury}`,
         });
       } catch {
         // non-fatal
