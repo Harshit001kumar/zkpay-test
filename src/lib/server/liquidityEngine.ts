@@ -809,6 +809,14 @@ export async function processInternalLiquidityOrder(
     return order;
   }
 
+  // Never let a worker instance missing LIQUIDITY_*_PRIVATE_KEY steal claimOrderForPayout and prematurely refund a swap
+  if (!getLiquidityWalletAddress(destDef.assetKey)) {
+    console.warn(
+      `[LiquidityEngine] Skipping payout claim for ${order.swapId}: ${destDef.assetKey} hot wallet key is not configured on this instance.`
+    );
+    return order;
+  }
+
   // Atomic cross-instance payout claim
   const claimed = await claimOrderForPayout(order.swapId);
   if (!claimed) {
