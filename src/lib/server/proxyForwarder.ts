@@ -764,10 +764,56 @@ export async function checkAndForwardProxyDeposit(order: ProxySwapOrder): Promis
     order.status === "SETTLED" ||
     order.status === "FAILED" ||
     order.status === "REFUNDED" ||
+    order.status === "REFUNDING" ||
+    order.status === "REFUND_PENDING" ||
     order.status === "EXPIRED" ||
     order.status === "NEEDS_MANUAL_REVIEW" ||
     order.status === "RECOVERED"
   ) {
+    return order;
+  }
+
+  // HARD DEADLINE GUARD: Never forward user funds to an expired upstream Solver quote!
+  // Forwarding past quote deadline forces a slow multi-hour upstream solver refund.
+  // (Orders that ALREADY have a broadcast forwardTxHash still proceed below to reconcile their receipt.)
+  if (order.expiresAt && Date.now() > order.expiresAt && !order.forwardTxHash) {
+    if (Date.now() > order.expiresAt + 60_000) {
+      const hasFunds = await checkProxyDepositFundsTriState(order);
+      if (hasFunds === false) {
+        return (await updateProxySwapOrder(order.swapId, { status: "EXPIRED" })) || {
+          ...order,
+          status: "EXPIRED",
+        };
+      }
+      if (hasFunds === true) {
+        const claimedRefund = await claimOrderForRefund(order.swapId);
+        if (claimedRefund) {
+          const hadSystemFault = Boolean(
+            claimedRefund.error &&
+              /relayer|rpc|empty|rever|timeout|busy|unavailable|oracle|paused|velocity/i.test(
+                claimedRefund.error
+              )
+          );
+          const refundRes = await recoverProxyDeposit(claimedRefund.proxyDepositAddress, {
+            action: "refund",
+            chargeRefundGasFee: !hadSystemFault,
+          }).catch((e: any) => ({ success: false, message: e?.message || "Auto-refund error", txHash: undefined }));
+          if (refundRes.success) {
+            return (await getProxyOrderBySwapId(order.swapId)) || {
+              ...claimedRefund,
+              status: "REFUNDED",
+              refundTxHash: refundRes.txHash,
+            };
+          }
+          return (
+            (await updateProxySwapOrder(order.swapId, {
+              status: "REFUND_PENDING",
+              error: refundRes.message || "Expired deposit queued for automatic refund",
+            })) || { ...claimedRefund, status: "REFUND_PENDING" }
+          );
+        }
+      }
+    }
     return order;
   }
 
@@ -1329,12 +1375,7 @@ async function checkEvmDeposit(order: ProxySwapOrder): Promise<ProxySwapOrder> {
     try {
     const rawKey = getDecryptedProxyPrivateKey(order);
     const proxyAccount = privateKeyToAccount(rawKey);
-
-    const tokenDecimals = (await publicClient.readContract({
-      address: tokenAddress,
-      abi: ERC20_ABI,
-      functionName: "decimals",
-    })) as number;
+    const tokenDecimals = Number(preDecimals) || (resolvedSymbol === "USDC" || resolvedSymbol === "USDT" ? 6 : 18);
 
     const isStable = upperSymbol === "USDC" || upperSymbol === "USDT";
     const twoCentsUnits = isStable && tokenDecimals >= 2 ? 2n * 10n ** BigInt(tokenDecimals - 2) : 0n;
@@ -1513,9 +1554,11 @@ async function checkEvmDeposit(order: ProxySwapOrder): Promise<ProxySwapOrder> {
     }
 
     // ── LEGACY PATH: Dynamic Live Gas advance to proxy (for USDT, DAI, etc.) ──
-    const nativeBalance = await publicClient.getBalance({ address: proxyAddress });
-    const feeData = await publicClient.estimateFeesPerGas().catch(() => null);
-    const gasPrice = await publicClient.getGasPrice();
+    const [nativeBalance, feeData, gasPrice] = await Promise.all([
+      publicClient.getBalance({ address: proxyAddress }),
+      publicClient.estimateFeesPerGas().catch(() => null),
+      publicClient.getGasPrice(),
+    ]);
     const rawMaxFee = feeData?.maxFeePerGas && feeData.maxFeePerGas > gasPrice ? feeData.maxFeePerGas : gasPrice;
     const minChainGasPrice = chainKey === "polygon" ? 40_000_000_000n : chainKey === "bsc" ? BSC_MIN_GAS_PRICE : 0n;
     const maxFee = rawMaxFee > minChainGasPrice ? rawMaxFee : minChainGasPrice;
@@ -4392,11 +4435,13 @@ export async function runProxySweeperTick(): Promise<{ checked: number; processe
   let processed = 0;
 
   try {
-    // Phase 1: Sweep PENDING_DEPOSIT / FORWARDING orders
+    // Phase 1: Sweep PENDING_DEPOSIT / FORWARDING orders in parallel batches of 4 with a 42s serverless time budget
+    // so active swaps never queue behind slow RPC calls or die at Vercel's 60s maxDuration.
+    const SWEEPER_TICK_BUDGET_MS = 42_000;
+    const SWEEPER_BATCH_CONCURRENCY = 4;
     const pendingOrders = await getPendingProxyOrders();
     if (pendingOrders && pendingOrders.length > 0) {
-      checked += pendingOrders.length;
-      for (const order of pendingOrders) {
+      const processOnePendingOrder = async (order: ProxySwapOrder) => {
         try {
           if (
             order.status === "PAYING_OUT" ||
@@ -4409,7 +4454,7 @@ export async function runProxySweeperTick(): Promise<{ checked: number; processe
               const { processInternalLiquidityOrder } = await import("./liquidityEngine");
               const res = await processInternalLiquidityOrder(order);
               if (res.status === "SETTLED" || res.status === "REFUNDED") processed++;
-              continue;
+              return;
             }
             // Never auto-refund a PAYING_OUT order without destinationTxHash — escalate to manual review to block double-pay
             const startedAt = order.payoutStartedAt || order.lastAttemptAt || order.createdAt;
@@ -4420,7 +4465,7 @@ export async function runProxySweeperTick(): Promise<{ checked: number; processe
                   "Liquidity payout worker timed out before recording tx hash; frozen for manual verification.",
               });
             }
-            continue;
+            return;
           }
 
           if (order.status === "REFUNDING") {
@@ -4431,7 +4476,7 @@ export async function runProxySweeperTick(): Promise<{ checked: number; processe
                 error: "Refund worker timed out; re-queued for automatic refund.",
               });
             }
-            continue;
+            return;
           }
 
           const effectiveOrderExpiry =
@@ -4450,7 +4495,7 @@ export async function runProxySweeperTick(): Promise<{ checked: number; processe
                 ? STUCK_REFUND_COOLDOWN_MS
                 : EXPIRED_RECHECK_COOLDOWN_MS;
             if (!canCheckWithCooldown(`expired:${order.swapId}`, cooldownMs)) {
-              continue;
+              return;
             }
 
             // Single tri-state balance check: if confirmed empty (false), mark EXPIRED immediately so we never poll abandoned addresses for another hour!
@@ -4477,17 +4522,17 @@ export async function runProxySweeperTick(): Promise<{ checked: number; processe
                 }
                 processed++;
               }
-              continue;
+              return;
             }
             if (hasFundsState === null) {
               // Transient RPC error while checking balance; retry on next tick
-              continue;
+              return;
             }
 
             // Atomically claim order for refund so expired-order auto-refund cannot race with payout
             const claimedRefund = await claimOrderForRefund(order.swapId);
             if (!claimedRefund) {
-              continue;
+              return;
             }
 
             try {
@@ -4542,6 +4587,15 @@ export async function runProxySweeperTick(): Promise<{ checked: number; processe
         } catch (itemErr) {
           console.warn(`[ProxySweeperDaemon] Error sweeping order ${order.swapId}:`, itemErr);
         }
+      };
+
+      for (let i = 0; i < pendingOrders.length; i += SWEEPER_BATCH_CONCURRENCY) {
+        if (Date.now() - sweeperTickStartedAt > SWEEPER_TICK_BUDGET_MS) {
+          break;
+        }
+        const batch = pendingOrders.slice(i, i + SWEEPER_BATCH_CONCURRENCY);
+        checked += batch.length;
+        await Promise.allSettled(batch.map((ord) => processOnePendingOrder(ord)));
       }
     }
 

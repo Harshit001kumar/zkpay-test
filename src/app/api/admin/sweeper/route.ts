@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { verifyAdminRequest } from "@/lib/server/adminAuth";
 import { getRelayerAddress, getRelayerBalance } from "@/lib/server/relayer";
+import { runProxySweeperTick } from "@/lib/server/proxyForwarder";
 
 export const dynamic = "force-dynamic";
 
@@ -49,9 +50,11 @@ export async function POST(req: Request) {
     return NextResponse.json({ error: auth.error || "Unauthorized" }, { status: auth.status });
   }
 
+  const tick = await runProxySweeperTick();
   return NextResponse.json({
     success: true,
-    sweptCount: 0,
+    checkedCount: tick.checked,
+    sweptCount: tick.processed,
     results: [],
   });
 }

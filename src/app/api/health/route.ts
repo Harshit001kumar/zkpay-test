@@ -7,7 +7,7 @@ export const dynamic = "force-dynamic";
 export const maxDuration = 60;
 
 let lastHealthSweepAt = 0;
-const HEALTH_SWEEP_MIN_INTERVAL_MS = 25_000;
+const HEALTH_SWEEP_MIN_INTERVAL_MS = 20_000;
 
 function timingSafeSecretMatch(provided: string, expected: string): boolean {
   const a = Buffer.from(provided);
@@ -16,42 +16,43 @@ function timingSafeSecretMatch(provided: string, expected: string): boolean {
   return crypto.timingSafeEqual(a, b);
 }
 
-/**
- * GET /api/health
- * 
- * Lightweight health-check endpoint for Render & external monitors.
- * Ensures the background sweeper daemon is scheduled on persistent hosts (Render)
- * without running heavy DB/RPC sweeps on every probe.
- * Pass ?sweep=1 (used by external cron on Vercel serverless) to trigger a debounced sweep.
- */
-export async function GET(req: Request) {
+export async function handleHealthRequest(
+  req: Request,
+  extraFields?: Record<string, unknown>
+) {
   let tickResult: { checked: number; processed: number } | undefined;
   let sweepSkipped = false;
   let sweepAuthorized = false;
+
   try {
     ensureProxySweeperDaemonRunning();
     const { searchParams } = new URL(req.url);
-    if (searchParams.get("sweep") === "1") {
+    if (searchParams.get("sweep") === "1" || searchParams.get("sweep") === "true") {
       const cronSecret = process.env.CRON_SECRET?.trim();
-      if (!cronSecret) {
-        if (process.env.NODE_ENV === "production") {
-          return NextResponse.json(
-            { error: "Unauthorized sweep trigger" },
-            { status: 401, headers: { "Cache-Control": "no-store, max-age=0" } }
-          );
-        }
-        const { response: rateLimitResp } = enforceRateLimit(req, "create", undefined, { cors: false });
-        if (rateLimitResp) return rateLimitResp;
-      } else {
+      if (cronSecret) {
         const authHeader = req.headers.get("authorization") || "";
         const bearer = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
-        const provided = bearer || req.headers.get("x-cron-secret")?.trim() || "";
+        const querySecret =
+          searchParams.get("secret")?.trim() ||
+          searchParams.get("cron_secret")?.trim() ||
+          "";
+        const provided =
+          bearer || req.headers.get("x-cron-secret")?.trim() || querySecret;
         if (!provided || !timingSafeSecretMatch(provided, cronSecret)) {
+          console.warn(
+            "[HealthSweep] Rejected ?sweep=1: CRON_SECRET is set in env, but request lacked matching Authorization Bearer, x-cron-secret header, or ?secret= param."
+          );
           return NextResponse.json(
             { error: "Unauthorized sweep trigger" },
             { status: 401, headers: { "Cache-Control": "no-store, max-age=0" } }
           );
         }
+      } else {
+        // No CRON_SECRET configured: allow debounced cron sweeps protected by IP rate limit
+        const { response: rateLimitResp } = enforceRateLimit(req, "tokens", undefined, {
+          cors: false,
+        });
+        if (rateLimitResp) return rateLimitResp;
       }
       sweepAuthorized = true;
 
@@ -63,17 +64,22 @@ export async function GET(req: Request) {
         sweepSkipped = true;
       }
     }
-  } catch {
-    // Non-fatal
+  } catch (err) {
+    console.warn("[HealthSweep] Sweep tick warning:", err);
   }
 
   return NextResponse.json(
     {
       status: "ok",
+      ...(extraFields || {}),
       timestamp: Date.now(),
       ...(sweepAuthorized && tickResult ? { tick: tickResult } : {}),
       ...(sweepAuthorized && sweepSkipped ? { sweepSkipped: true } : {}),
     },
     { headers: { "Cache-Control": "no-store, max-age=0" } }
   );
+}
+
+export async function GET(req: Request) {
+  return handleHealthRequest(req);
 }

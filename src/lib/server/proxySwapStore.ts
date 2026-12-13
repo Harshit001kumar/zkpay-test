@@ -306,16 +306,16 @@ export async function getPendingProxyOrders(): Promise<ProxySwapOrder[]> {
     if (db) {
       const collection = db.collection<ProxySwapOrder>("proxy_swap_orders");
       const activeCutoff = Date.now() - 60_000;
-      const [inFlightOrRefund, activePending, expiredPending] = await Promise.all([
+      const [activePending, inFlightOrRefund, expiredPending] = await Promise.all([
         collection
-          .find({ status: { $in: ["FORWARDING", "REFUNDING", "REFUND_PENDING", "PAYING_OUT"] } })
-          .sort({ createdAt: 1 })
+          .find({ status: { $in: ["PENDING_DEPOSIT", "DETECTED"] }, expiresAt: { $gte: activeCutoff } })
+          .sort({ lastAttemptAt: 1, createdAt: -1 })
           .limit(50)
           .toArray(),
         collection
-          .find({ status: { $in: ["PENDING_DEPOSIT", "DETECTED"] }, expiresAt: { $gte: activeCutoff } })
-          .sort({ createdAt: 1 })
-          .limit(50)
+          .find({ status: { $in: ["PAYING_OUT", "FORWARDING", "REFUNDING", "REFUND_PENDING"] } })
+          .sort({ lastAttemptAt: 1, createdAt: 1 })
+          .limit(40)
           .toArray(),
         collection
           .find({
@@ -327,7 +327,8 @@ export async function getPendingProxyOrders(): Promise<ProxySwapOrder[]> {
           .toArray(),
       ]);
 
-      const combined = [...inFlightOrRefund, ...activePending, ...expiredPending];
+      // Prioritize active unexpired swaps FIRST so fresh deposits forward within <60s and never starve behind stuck refunds
+      const combined = [...activePending, ...inFlightOrRefund, ...expiredPending];
       const seen = new Set<string>();
       const deduped: ProxySwapOrder[] = [];
       for (const ord of combined) {

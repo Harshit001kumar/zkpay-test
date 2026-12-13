@@ -475,9 +475,10 @@ export function getEvmRpcConfig(chainStr: string): EvmRpcConfig {
  * Returns a resilient viem PublicClient with Infura, NowNodes, and public fallbacks.
  */
 export function getResilientPublicClientForChain(chainStr: string) {
-  const { chain, transports } = getEvmRpcConfig(chainStr);
+  const { chain, key, transports } = getEvmRpcConfig(chainStr);
   return createPublicClient({
     chain,
+    pollingInterval: key === "eth" ? 3_500 : 1_500,
     transport: fallback(transports, { rank: false, retryCount: 2 }),
   });
 }
