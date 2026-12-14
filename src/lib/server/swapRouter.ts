@@ -672,15 +672,16 @@ export function validateSwapAmount(amountStr: string, originAssetId: string): vo
   normalizeAndValidateSwapAmount(amountStr, originAssetId);
 }
 
-function buildSolverHeaders(): Record<string, string> {
+function buildSolverHeaders(includeApiKey = true): Record<string, string> {
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
     "Accept": "application/json",
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36 ZkPay/1.0",
   };
-  if (process.env.NEAR_INTENTS_API_KEY) {
-    headers["X-API-Key"] = process.env.NEAR_INTENTS_API_KEY;
-    headers["Authorization"] = `Bearer ${process.env.NEAR_INTENTS_API_KEY}`;
+  const cleanKey = (process.env.NEAR_INTENTS_API_KEY || "").trim().replace(/^["']|["']$/g, "").trim();
+  if (includeApiKey && cleanKey) {
+    headers["X-API-Key"] = cleanKey;
+    headers["Authorization"] = `Bearer ${cleanKey}`;
   }
   return headers;
 }
@@ -692,6 +693,11 @@ async function fetchSolverApi(endpoint: string, options: RequestInit): Promise<a
   let response: Response;
   try {
     response = await fetch(endpoint, options);
+    const reqHeaders = (options.headers || {}) as Record<string, string>;
+    if ((response.status === 401 || response.status === 403) && (reqHeaders["Authorization"] || reqHeaders["X-API-Key"])) {
+      console.warn(`[SwapRouter] Upstream solver rejected NEAR_INTENTS_API_KEY (${response.status}); retrying unauthenticated.`);
+      response = await fetch(endpoint, { ...options, headers: buildSolverHeaders(false) });
+    }
   } catch (networkErr: any) {
     const err: any = new Error("The decentralized solver network is currently unreachable. Please retry shortly.");
     err.code = "SOLVER_NETWORK_BUSY";
@@ -731,7 +737,12 @@ async function fetchSolverApi(endpoint: string, options: RequestInit): Promise<a
   if (!response.ok) {
     const rawMsg = data.message || (typeof data.error === "string" ? data.error : "Failed to execute request on solver network.");
     const err: any = new Error(rawMsg);
-    err.statusCode = response.status >= 400 && response.status < 500 ? response.status : 502;
+    err.statusCode =
+      response.status === 401 || response.status === 403
+        ? 503
+        : response.status >= 400 && response.status < 500
+        ? response.status
+        : 502;
     err.rawMessage = rawMsg;
 
     // Granular solver error classification
