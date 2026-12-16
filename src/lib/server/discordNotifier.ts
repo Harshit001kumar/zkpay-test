@@ -18,6 +18,9 @@ const MAX_MEM_DEDUPE = 2_000;
 const notifiedSwapIds = new Set<string>();
 let cachedLiquidity: { data: LiquiditySnapshotMap; fetchedAt: number } | null = null;
 let inflightLiquidity: Promise<LiquiditySnapshotMap | null> | null = null;
+let lastDailySentDayKey: string | null = null;
+let lastDailyAttemptAt = 0;
+const DAILY_RETRY_COOLDOWN_MS = 5 * 60_000;
 
 export function getConfiguredDiscordWebhookUrl(rawOverride?: string): string | null {
   let raw = (rawOverride ?? process.env.DISCORD_WEBHOOK_URL ?? "").trim();
@@ -69,7 +72,7 @@ function resolveTokenMeta(
   if (!sym || sym.length > 12) sym = "TOKEN";
 
   const byChainSym = SWAP_ALLOWED_TOKENS.find(
-    (t) => t.symbol.toUpperCase() === sym && (!normChain || t.chain.toLowerCase() === normChain)
+    (t) => t.symbol.toUpperCase() === sym && (!normChain || t.blockchain.toLowerCase() === normChain)
   );
   if (byChainSym) return { symbol: byChainSym.symbol.toUpperCase(), decimals: byChainSym.decimals };
 
@@ -445,7 +448,7 @@ export async function notifyProxySwapSettledToDiscord(
 export async function notifyDirectSwapSettledToDiscord(
   order: DirectSwapOrder | null | undefined,
   statusInfo?: {
-    settledAmount?: string | null;
+    settledAmount?: string | number | null;
     destinationTxHash?: string | null;
     destinationExplorerUrl?: string | null;
   }
@@ -504,8 +507,380 @@ export async function notifyDirectSwapSettledToDiscord(
   }
 }
 
+export interface DailyReviewLargestSwap {
+  swapId: string;
+  mode: "INTERNAL_POOL" | "SOLVER" | "DIRECT";
+  fromSymbol: string;
+  toSymbol: string;
+  amountInFormatted: string;
+  amountOutFormatted: string;
+  usd: number;
+  explorerUrl: string | null;
+}
+
+export interface DailyReviewSummaryInput {
+  dayKey: string;
+  totalVolumeUsd: number;
+  poolVolumeUsd: number;
+  solverVolumeUsd: number;
+  directVolumeUsd: number;
+  poolSettled: number;
+  solverSettled: number;
+  directSettled: number;
+  refundedCount: number;
+  failedOrReviewCount: number;
+  inFlightCount: number;
+  totalZkpayFeesUsd: number;
+  totalPartnerFeesUsd: number;
+  largestSwap: DailyReviewLargestSwap | null;
+  topPairs: Array<{ pair: string; volumeUsd: number; count: number }>;
+  liquidity: LiquiditySnapshotMap | null;
+}
+
+export function buildDailyReviewDiscordPayload(input: DailyReviewSummaryInput) {
+  const totalSettled = input.poolSettled + input.solverSettled + input.directSettled;
+  const avgSwapUsd = totalSettled > 0 ? input.totalVolumeUsd / totalSettled : 0;
+  const attempted = totalSettled + input.refundedCount + input.failedOrReviewCount;
+  const fillRatePct = attempted > 0 ? Math.round((totalSettled / attempted) * 1000) / 10 : 100;
+
+  const liqField = formatLiquidityField(input.liquidity);
+  const hasIssue = liqField.hasWarning || input.failedOrReviewCount > 0;
+  const color = hasIssue ? 0xf59e0b : 0x6366f1;
+
+  let largestText = "No settled swaps in the last 24 hours";
+  if (input.largestSwap) {
+    const ls = input.largestSwap;
+    const modeTag =
+      ls.mode === "INTERNAL_POOL" ? "⚡ Pool" : ls.mode === "DIRECT" ? "🔗 Direct" : "🌐 Solver";
+    const inAmt = formatTrimmedAmount(ls.amountInFormatted, 6);
+    const outAmt = formatTrimmedAmount(ls.amountOutFormatted, 6);
+    const txPart = ls.explorerUrl ? ` · [Tx](${ls.explorerUrl})` : "";
+    largestText = `**${inAmt} ${ls.fromSymbol} → ${outAmt} ${ls.toSymbol}** (~$${ls.usd.toFixed(2)}) · ${modeTag} · \`${ls.swapId}\`${txPart}`;
+  }
+
+  const topPairsText =
+    input.topPairs.length > 0
+      ? input.topPairs
+          .slice(0, 3)
+          .map(
+            (p, idx) =>
+              `${idx + 1}. **${p.pair}** — $${p.volumeUsd.toFixed(2)} (${p.count} ${p.count === 1 ? "swap" : "swaps"})`
+          )
+          .join("\n")
+      : "No pair activity in the last 24 hours";
+
+  const healthTail = [
+    `✅ ${fillRatePct}% fill`,
+    `↩️ ${input.refundedCount} refund`,
+    ...(input.inFlightCount > 0 ? [`⏳ ${input.inFlightCount} active`] : []),
+    ...(input.failedOrReviewCount > 0 ? [`⚠️ ${input.failedOrReviewCount} issue`] : []),
+  ].join(" · ");
+
+  return {
+    embeds: [
+      {
+        title: `📊 ZkPay Daily 24h Review — ${input.dayKey}`,
+        color,
+        fields: [
+          {
+            name: "24h Settled Volume",
+            value: `**$${input.totalVolumeUsd.toFixed(2)}**\n${totalSettled} ${totalSettled === 1 ? "swap" : "swaps"} · Avg $${avgSwapUsd.toFixed(2)}`,
+            inline: true,
+          },
+          {
+            name: "24h Fees Earned",
+            value: `**ZkPay: $${input.totalZkpayFeesUsd.toFixed(4)}**\nPartner: $${input.totalPartnerFeesUsd.toFixed(4)}`,
+            inline: true,
+          },
+          {
+            name: "Routes & Reliability",
+            value: `⚡ Pool: ${input.poolSettled} ($${input.poolVolumeUsd.toFixed(2)})\n🌐 Solver: ${input.solverSettled} · 🔗 Direct: ${input.directSettled}\n${healthTail}`,
+            inline: true,
+          },
+          {
+            name: "🏆 Largest Transaction (24h)",
+            value: largestText,
+            inline: false,
+          },
+          {
+            name: "🔥 Top Pairs (24h)",
+            value: topPairsText,
+            inline: false,
+          },
+          {
+            name: liqField.title,
+            value: liqField.value,
+            inline: false,
+          },
+        ],
+        footer: {
+          text: "ZkPay Daily 24h Digest · Auto-sent daily at 00:00 UTC (05:30 IST)",
+        },
+        timestamp: new Date().toISOString(),
+      },
+    ],
+  };
+}
+
+export async function maybeSendDailyDiscordReview(nowMs = Date.now()): Promise<boolean> {
+  try {
+    const webhookUrl = getConfiguredDiscordWebhookUrl();
+    if (!webhookUrl) return false;
+
+    const dayKey = new Date(nowMs).toISOString().slice(0, 10);
+    if (lastDailySentDayKey === dayKey) return false;
+    if (lastDailyAttemptAt > 0 && nowMs - lastDailyAttemptAt < DAILY_RETRY_COOLDOWN_MS) {
+      return false;
+    }
+
+    const db = await getMongoDb();
+    if (!db) return false;
+
+    const reportCol = db.collection("discord_daily_reports");
+    const existing = await reportCol.findOne({ _id: dayKey as any });
+    if (existing && (existing as any).status === "SENT") {
+      lastDailySentDayKey = dayKey;
+      return false;
+    }
+
+    lastDailyAttemptAt = nowMs;
+    try {
+      await reportCol.findOneAndUpdate(
+        {
+          _id: dayKey as any,
+          status: { $ne: "SENT" },
+          claimedAt: { $lte: nowMs - 120_000 },
+        } as any,
+        {
+          $set: {
+            status: "SENDING",
+            claimedAt: nowMs,
+          },
+        },
+        { upsert: true }
+      );
+    } catch (lockErr: any) {
+      if (lockErr?.code === 11000) return false;
+      throw lockErr;
+    }
+
+    const sinceMs = nowMs - 24 * 60 * 60 * 1000;
+    const [proxyOrders, directOrders, liquidity] = await Promise.all([
+      db
+        .collection<ProxySwapOrder>("proxy_swap_orders")
+        .find({ createdAt: { $gte: sinceMs } } as any, { projection: { encryptedPrivateKey: 0 } as any })
+        .toArray(),
+      db
+        .collection<DirectSwapOrder>("direct_swap_orders")
+        .find({ createdAt: { $gte: sinceMs } } as any)
+        .toArray()
+        .catch((): DirectSwapOrder[] => []),
+      getCachedLiquiditySnapshot(),
+    ]);
+
+    const symbolsNeeded = new Set<string>();
+    for (const o of proxyOrders) {
+      if (o.status === "SETTLED") {
+        symbolsNeeded.add(resolveTokenMeta(o.originAssetId, o.fromAsset, o.chain).symbol);
+      }
+    }
+    for (const d of directOrders) {
+      if (d.lastKnownStatus === "SETTLED") {
+        symbolsNeeded.add(resolveTokenMeta(d.originAssetId, d.fromAsset, d.originChain).symbol);
+      }
+    }
+
+    const prices: Record<string, number> = {
+      USDC: 1,
+      USDT: 1,
+      DAI: 1,
+      LTC: liquidity?.["ltc:LTC"]?.priceUsd || 0,
+      SOL: liquidity?.["sol:SOL"]?.priceUsd || 0,
+    };
+    await Promise.all(
+      Array.from(symbolsNeeded).map(async (sym) => {
+        const live = await getLiveTokenPriceUsd(sym).catch(() => 0);
+        if (live > 0) prices[sym] = live;
+      })
+    );
+
+    let totalVolumeUsd = 0;
+    let poolVolumeUsd = 0;
+    let solverVolumeUsd = 0;
+    let directVolumeUsd = 0;
+    let poolSettled = 0;
+    let solverSettled = 0;
+    let directSettled = 0;
+    let refundedCount = 0;
+    let failedOrReviewCount = 0;
+    let inFlightCount = 0;
+    let totalZkpayFeesUsd = 0;
+    let totalPartnerFeesUsd = 0;
+    let largestSwap: DailyReviewLargestSwap | null = null;
+    const pairMap = new Map<string, { pair: string; volumeUsd: number; count: number }>();
+
+    const recordPair = (pair: string, usd: number) => {
+      const cur = pairMap.get(pair) || { pair, volumeUsd: 0, count: 0 };
+      cur.volumeUsd += usd;
+      cur.count += 1;
+      pairMap.set(pair, cur);
+    };
+
+    for (const o of proxyOrders) {
+      if (o.status === "SETTLED") {
+        const originMeta = resolveTokenMeta(o.originAssetId, o.fromAsset, o.chain);
+        const destMeta = resolveTokenMeta(
+          o.destinationAssetId || o.toAsset,
+          o.toAsset,
+          o.destinationChain
+        );
+        const originPrice = prices[originMeta.symbol] || 0;
+        const totalInNum =
+          Number.parseFloat(o.totalAmountFormatted || "") ||
+          atomicToNum(o.totalAmountIn, originMeta.decimals);
+        const swapUsd = originPrice > 0 ? totalInNum * originPrice : 0;
+
+        const zkpayOriginFeeNum = o.zkpayFeeAmount
+          ? atomicToNum(o.zkpayFeeAmount, originMeta.decimals)
+          : Math.max(
+              0,
+              atomicToNum(o.feeAmount, originMeta.decimals) -
+                atomicToNum(o.partnerFeeAmount, originMeta.decimals)
+            );
+        const payoutFixedFeeUsd = o.payoutFixedFeeAmount
+          ? atomicToNum(o.payoutFixedFeeAmount, 6)
+          : 0;
+        const zkpayFeeUsd = zkpayOriginFeeNum * originPrice + payoutFixedFeeUsd;
+        const partnerFeeUsd =
+          typeof o.partnerFeeUsd === "number" && o.partnerFeeUsd > 0
+            ? o.partnerFeeUsd
+            : atomicToNum(o.partnerFeeAmount, originMeta.decimals) * originPrice;
+
+        const isPool = o.fulfillmentMode === "INTERNAL_POOL";
+        totalVolumeUsd += swapUsd;
+        totalZkpayFeesUsd += zkpayFeeUsd;
+        totalPartnerFeesUsd += partnerFeeUsd;
+        if (isPool) {
+          poolSettled++;
+          poolVolumeUsd += swapUsd;
+        } else {
+          solverSettled++;
+          solverVolumeUsd += swapUsd;
+        }
+
+        const pairKey = `${originMeta.symbol} → ${destMeta.symbol}`;
+        recordPair(pairKey, swapUsd);
+
+        if (!largestSwap || swapUsd > largestSwap.usd) {
+          largestSwap = {
+            swapId: o.swapId,
+            mode: isPool ? "INTERNAL_POOL" : "SOLVER",
+            fromSymbol: originMeta.symbol,
+            toSymbol: destMeta.symbol,
+            amountInFormatted: o.totalAmountFormatted,
+            amountOutFormatted: o.settledAmountFormatted || o.expectedAmountOutFormatted || "—",
+            usd: swapUsd,
+            explorerUrl: sanitizeExplorerUrl(
+              o.destinationExplorerUrl,
+              o.destinationChain,
+              o.destinationTxHash || o.forwardTxHash || null
+            ),
+          };
+        }
+      } else if (o.status === "REFUNDED" || o.status === "RECOVERED") {
+        refundedCount++;
+      } else if (
+        o.status === "FAILED" ||
+        o.status === "NEEDS_MANUAL_REVIEW" ||
+        o.status === "REFUND_PENDING"
+      ) {
+        failedOrReviewCount++;
+      } else if (
+        o.status === "DETECTED" ||
+        o.status === "PAYING_OUT" ||
+        o.status === "FORWARDING" ||
+        o.status === "FORWARDED" ||
+        o.status === "REFUNDING"
+      ) {
+        inFlightCount++;
+      }
+    }
+
+    for (const d of directOrders) {
+      if (d.lastKnownStatus === "SETTLED") {
+        const originMeta = resolveTokenMeta(d.originAssetId, d.fromAsset, d.originChain);
+        const destMeta = resolveTokenMeta(d.toAsset, d.toAsset, d.destinationChain);
+        const originPrice = prices[originMeta.symbol] || 0;
+        const totalInNum =
+          Number.parseFloat(d.totalAmountFormatted || "") ||
+          atomicToNum(d.totalAmountIn, originMeta.decimals);
+        const swapUsd = originPrice > 0 ? totalInNum * originPrice : 0;
+
+        directSettled++;
+        directVolumeUsd += swapUsd;
+        totalVolumeUsd += swapUsd;
+        recordPair(`${originMeta.symbol} → ${destMeta.symbol}`, swapUsd);
+
+        if (!largestSwap || swapUsd > largestSwap.usd) {
+          largestSwap = {
+            swapId: d.swapId,
+            mode: "DIRECT",
+            fromSymbol: originMeta.symbol,
+            toSymbol: destMeta.symbol,
+            amountInFormatted: d.totalAmountFormatted,
+            amountOutFormatted: d.estimatedAmountOut || "—",
+            usd: swapUsd,
+            explorerUrl: null,
+          };
+        }
+      } else if (d.lastKnownStatus === "REFUNDED") {
+        refundedCount++;
+      } else if (d.lastKnownStatus === "FAILED") {
+        failedOrReviewCount++;
+      }
+    }
+
+    const topPairs = Array.from(pairMap.values()).sort((a, b) => b.volumeUsd - a.volumeUsd);
+    const payload = buildDailyReviewDiscordPayload({
+      dayKey,
+      totalVolumeUsd,
+      poolVolumeUsd,
+      solverVolumeUsd,
+      directVolumeUsd,
+      poolSettled,
+      solverSettled,
+      directSettled,
+      refundedCount,
+      failedOrReviewCount,
+      inFlightCount,
+      totalZkpayFeesUsd,
+      totalPartnerFeesUsd,
+      largestSwap,
+      topPairs,
+      liquidity,
+    });
+
+    const sent = await postDiscordWebhook(webhookUrl, payload);
+    if (sent) {
+      lastDailySentDayKey = dayKey;
+      await reportCol
+        .updateOne({ _id: dayKey as any }, { $set: { status: "SENT", sentAt: Date.now() } })
+        .catch(() => {});
+      return true;
+    }
+
+    await reportCol.deleteOne({ _id: dayKey as any }).catch(() => {});
+    return false;
+  } catch (err) {
+    console.warn("[DiscordNotifier] maybeSendDailyDiscordReview error:", err);
+    return false;
+  }
+}
+
 export function __resetDiscordNotifierTestState(): void {
   notifiedSwapIds.clear();
   cachedLiquidity = null;
   inflightLiquidity = null;
+  lastDailySentDayKey = null;
+  lastDailyAttemptAt = 0;
 }

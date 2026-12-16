@@ -31,7 +31,10 @@ import {
   getDecryptedProxyPrivateKey,
 } from "./proxySwapStore";
 import { creditPartnerFeeOnSettlement } from "./partnerBalanceStore";
-import { notifyProxySwapSettledToDiscord } from "./discordNotifier";
+import {
+  notifyProxySwapSettledToDiscord,
+  maybeSendDailyDiscordReview,
+} from "./discordNotifier";
 import { getRelayerWalletClient, getRelayerWalletClientForChain } from "./relayer";
 import { decodeBase58 } from "./proxyWallets";
 import {
@@ -4654,6 +4657,9 @@ export async function runProxySweeperTick(): Promise<{ checked: number; processe
     } catch (directPollErr) {
       console.warn("[ProxySweeperDaemon] Direct paylink watch polling warning:", directPollErr);
     }
+
+    // Phase 5: Automatic once-daily 24h Discord review (0ms in-memory check after day is sent)
+    maybeSendDailyDiscordReview().catch(() => {});
   } catch (daemonErr) {
     console.warn("[ProxySweeperDaemon] Sweeper tick error:", daemonErr);
   } finally {
