@@ -42,6 +42,10 @@ import {
   type ProxySwapOrder,
 } from "./proxySwapStore";
 import {
+  notifyProxySwapSettledToDiscord,
+  notifyDirectSwapSettledToDiscord,
+} from "./discordNotifier";
+import {
   saveDirectSwapOrder,
   getDirectSwapByDepositAddress,
   updateDirectSwapStatus,
@@ -1774,6 +1778,7 @@ export async function getSwapStatus(depositAddress: string) {
           creditPartnerFeeOnSettlement(currentOrder).catch((e) =>
             console.warn("[SwapRouter] Partner fee settlement credit error:", e)
           );
+          notifyProxySwapSettledToDiscord(currentOrder).catch(() => {});
           if (currentOrder.paylinkId) {
             import("./paylinkStore")
               .then((m) =>
@@ -1916,6 +1921,13 @@ export async function getSwapStatus(depositAddress: string) {
         if (!directOrder) return;
         if (directOrder.lastKnownStatus !== upperMapped) {
           await updateDirectSwapStatus(directOrder.swapId, upperMapped);
+        }
+        if (upperMapped === "SETTLED") {
+          notifyDirectSwapSettledToDiscord(directOrder, {
+            settledAmount: directStatus.settledAmount,
+            destinationTxHash: directStatus.destinationTxHash,
+            destinationExplorerUrl: directStatus.destinationExplorerUrl,
+          }).catch(() => {});
         }
         if (upperMapped === "SETTLED" && directOrder.paylinkId) {
           const m = await import("./paylinkStore");

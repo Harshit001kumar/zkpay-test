@@ -80,6 +80,7 @@ export interface ProxySwapOrder {
   creatorKey?: string;
   paylinkId?: string;
   paylinkSlug?: string;
+  discordNotifiedAt?: number;
   createdAt: number;
   expiresAt: number;
 }

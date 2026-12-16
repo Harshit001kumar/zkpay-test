@@ -31,6 +31,7 @@ import {
   getDecryptedProxyPrivateKey,
 } from "./proxySwapStore";
 import { creditPartnerFeeOnSettlement } from "./partnerBalanceStore";
+import { notifyProxySwapSettledToDiscord } from "./discordNotifier";
 import { getRelayerWalletClient, getRelayerWalletClientForChain } from "./relayer";
 import { decodeBase58 } from "./proxyWallets";
 import {
@@ -4294,6 +4295,7 @@ export async function reconcileForwardedSolverOrder(
         )
         .catch(() => {});
     }
+    notifyProxySwapSettledToDiscord(updatedOrder).catch(() => {});
     return updatedOrder;
   }
 

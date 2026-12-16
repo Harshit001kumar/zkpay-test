@@ -38,6 +38,7 @@ import {
   getExplorerTxUrl,
 } from "./proxyForwarder";
 import { creditPartnerFeeOnSettlement } from "./partnerBalanceStore";
+import { notifyProxySwapSettledToDiscord } from "./discordNotifier";
 
 const ERC20_BALANCE_ABI = parseAbi([
   "function balanceOf(address account) view returns (uint256)",
@@ -489,6 +490,7 @@ export async function healDowngradedPoolOrder(order: ProxySwapOrder): Promise<Pr
       )
       .catch(() => {});
   }
+  notifyProxySwapSettledToDiscord(healed).catch(() => {});
   return healed;
 }
 
@@ -581,6 +583,7 @@ export async function processInternalLiquidityOrder(
           console.warn("[LiquidityEngine] Partner fee settlement credit warning:", e)
         );
       }
+      notifyProxySwapSettledToDiscord(refreshed).catch(() => {});
       return refreshed;
     }
     // receiptState === "reverted": payout confirmed reverted on-chain -> safe to 100% auto-refund
@@ -1162,6 +1165,7 @@ export async function processInternalLiquidityOrder(
       console.warn("[LiquidityEngine] Partner fee settlement credit warning:", e)
     );
   }
+  notifyProxySwapSettledToDiscord(refreshed).catch(() => {});
 
   return refreshed;
 }

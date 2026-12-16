@@ -27,6 +27,7 @@ export interface DirectSwapOrder {
   paylinkId?: string;
   paylinkSlug?: string;
   lastKnownStatus?: string;
+  discordNotifiedAt?: number;
   createdAt: number;
   expiresAt: number;
 }
