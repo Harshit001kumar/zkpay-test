@@ -50,12 +50,6 @@ function rememberNotified(swapId: string): void {
   }
 }
 
-function truncateAddress(addr?: string | null): string {
-  const clean = (addr || "").trim();
-  if (clean.length <= 13) return clean || "—";
-  return `${clean.slice(0, 6)}...${clean.slice(-4)}`;
-}
-
 function resolveTokenMeta(
   assetIdOrSymbol?: string,
   fallbackSymbol?: string,
@@ -100,13 +94,24 @@ function atomicToNum(atomic?: string, decimals = 6): number {
   }
 }
 
-function formatTrimmedAmount(raw?: string | null, maxDecimals = 6): string {
+function formatTrimmedAmount(raw?: string | null, symbol?: string): string {
   const clean = (raw || "").trim();
   if (!clean) return "—";
   const num = Number(clean);
   if (!Number.isFinite(num)) return clean;
   if (num === 0) return "0";
-  return num.toFixed(maxDecimals).replace(/\.?0+$/, "");
+  const upper = (symbol || "").toUpperCase();
+  if (upper === "USDT" || upper === "USDC" || upper === "DAI") {
+    return num.toFixed(2);
+  }
+  const decimals = Math.abs(num) < 0.01 ? 6 : 4;
+  return num.toFixed(decimals).replace(/\.?0+$/, "");
+}
+
+function formatFeeUsd(usd: number): string {
+  if (!Number.isFinite(usd) || usd <= 0) return "$0.00";
+  if (usd >= 0.1) return `$${usd.toFixed(2)}`;
+  return `$${usd.toFixed(4).replace(/0{1,2}$/, "")}`;
 }
 
 function sanitizeExplorerUrl(
@@ -219,8 +224,8 @@ function formatLiquidityField(liquidity: LiquiditySnapshotMap | null): {
 } {
   if (!liquidity) {
     return {
-      title: "System Pool Liquidity",
-      value: "Snapshot temporarily unavailable",
+      title: "Liquidity",
+      value: "Unavailable",
       hasWarning: false,
     };
   }
@@ -228,7 +233,7 @@ function formatLiquidityField(liquidity: LiquiditySnapshotMap | null): {
   const entries: Array<{ label: string; item: LiquiditySnapshotMap[keyof LiquiditySnapshotMap] }> = [
     { label: "LTC", item: liquidity["ltc:LTC"] },
     { label: "SOL", item: liquidity["sol:SOL"] },
-    { label: "Polygon USDT", item: liquidity["polygon:USDT"] },
+    { label: "USDT", item: liquidity["polygon:USDT"] },
   ];
 
   let totalAvailUsd = 0;
@@ -238,31 +243,29 @@ function formatLiquidityField(liquidity: LiquiditySnapshotMap | null): {
   for (const { label, item } of entries) {
     if (!item || !item.configured) {
       hasWarning = true;
-      lines.push(`• **${label}**: Unconfigured`);
+      lines.push(`${label}: Unconfigured`);
       continue;
     }
-    totalAvailUsd += Number(item.availableUsd || 0);
+    const usd = Number(item.availableUsd || 0);
+    totalAvailUsd += usd;
 
     const flags: string[] = [];
-    if (item.paused) flags.push("⏸️ PAUSED");
+    if (item.paused) flags.push("Paused");
     if (!item.gasHealthy) {
-      flags.push("⚠️ LOW GAS");
+      flags.push("⚠️ Low gas");
       hasWarning = true;
     }
-    if (Number(item.availableUsd || 0) < LOW_LIQUIDITY_USD_THRESHOLD) {
-      flags.push("⚠️ LOW");
+    if (usd < LOW_LIQUIDITY_USD_THRESHOLD) {
+      flags.push("⚠️ Low");
       hasWarning = true;
     }
-    const badge = flags.length > 0 ? ` ${flags.join(" ")}` : " 🟢";
-    const availAmt = formatTrimmedAmount(item.availableFormatted, item.symbol === "USDT" ? 2 : 4);
-    const gasAmt = formatTrimmedAmount(item.gasBalanceFormatted, 4);
-    lines.push(
-      `• **${label}**: ${availAmt} ${item.symbol} ($${Number(item.availableUsd || 0).toFixed(2)} avail) · Gas: ${gasAmt} ${item.gasSymbol}${badge}`
-    );
+    const suffix = flags.length > 0 ? ` · ${flags.join(" · ")}` : "";
+    const availAmt = formatTrimmedAmount(item.availableFormatted, item.symbol);
+    lines.push(`${label}: ${availAmt} ($${usd.toFixed(2)})${suffix}`);
   }
 
   return {
-    title: `System Pool Liquidity ($${totalAvailUsd.toFixed(2)} Avail)`,
+    title: `Liquidity · $${totalAvailUsd.toFixed(2)}`,
     value: lines.join("\n"),
     hasWarning,
   };
@@ -271,10 +274,10 @@ function formatLiquidityField(liquidity: LiquiditySnapshotMap | null): {
 export function buildSwapSettledDiscordPayload(input: SwapDiscordSummaryInput) {
   const modeLabel =
     input.mode === "INTERNAL_POOL"
-      ? "⚡ Internal Pool"
+      ? "Pool"
       : input.mode === "DIRECT"
-      ? "🔗 Direct Route"
-      : "🌐 Solver Route";
+      ? "Direct"
+      : "Solver";
 
   const liqField = formatLiquidityField(input.liquidity);
   const color = liqField.hasWarning
@@ -283,57 +286,35 @@ export function buildSwapSettledDiscordPayload(input: SwapDiscordSummaryInput) {
     ? 0x10b981
     : 0x3b82f6;
 
-  const origChainLabel = (input.originChain || "").toUpperCase();
-  const destChainLabel = (input.destinationChain || "").toUpperCase();
-  const inAmt = formatTrimmedAmount(input.amountInFormatted, 6);
-  const outAmt = formatTrimmedAmount(input.amountOutFormatted, 6);
-  const usdText = input.swapUsd > 0 ? `\n~$${input.swapUsd.toFixed(2)} USD` : "";
+  const inAmt = formatTrimmedAmount(input.amountInFormatted, input.fromSymbol);
+  const outAmt = formatTrimmedAmount(input.amountOutFormatted, input.toSymbol);
+  const title =
+    input.swapUsd > 0
+      ? `Swap Settled · $${input.swapUsd.toFixed(2)}`
+      : "Swap Settled";
 
   const feeText =
     input.mode === "DIRECT"
-      ? "$0.0000 (0% Direct)"
+      ? "0% fee"
       : input.partnerFeeUsd > 0
-      ? `ZkPay: $${input.zkpayFeeUsd.toFixed(4)}\nPartner: $${input.partnerFeeUsd.toFixed(4)}`
-      : `ZkPay: $${input.zkpayFeeUsd.toFixed(4)}`;
+      ? `Fee: **${formatFeeUsd(input.zkpayFeeUsd)}** (+${formatFeeUsd(input.partnerFeeUsd)} partner)`
+      : `Fee: **${formatFeeUsd(input.zkpayFeeUsd)}**`;
 
-  const txPart = input.explorerUrl ? ` · [View Payout Tx](${input.explorerUrl})` : "";
+  const txPart = input.explorerUrl ? ` · [Tx](${input.explorerUrl})` : "";
 
   return {
     embeds: [
       {
-        title: `✅ Swap Settled — ${input.fromSymbol} → ${input.toSymbol}`,
+        title,
+        description: `**${inAmt} ${input.fromSymbol} → ${outAmt} ${input.toSymbol}**\n${modeLabel} · ${feeText}${txPart}`,
         color,
         fields: [
-          {
-            name: "Route & Amount",
-            value: `**${inAmt} ${input.fromSymbol}** (${origChainLabel}) → **${outAmt} ${input.toSymbol}** (${destChainLabel})${usdText}`,
-            inline: true,
-          },
-          {
-            name: "Fulfillment",
-            value: modeLabel,
-            inline: true,
-          },
-          {
-            name: "Fees Earned",
-            value: feeText,
-            inline: true,
-          },
-          {
-            name: "Order & Recipient",
-            value: `\`${input.swapId}\` · To \`${truncateAddress(input.recipient)}\`${txPart}`,
-            inline: false,
-          },
           {
             name: liqField.title,
             value: liqField.value,
             inline: false,
           },
         ],
-        footer: {
-          text: "ZkPay Settlement & Liquidity Monitor",
-        },
-        timestamp: new Date().toISOString(),
       },
     ],
   };
@@ -539,84 +520,50 @@ export interface DailyReviewSummaryInput {
 
 export function buildDailyReviewDiscordPayload(input: DailyReviewSummaryInput) {
   const totalSettled = input.poolSettled + input.solverSettled + input.directSettled;
-  const avgSwapUsd = totalSettled > 0 ? input.totalVolumeUsd / totalSettled : 0;
-  const attempted = totalSettled + input.refundedCount + input.failedOrReviewCount;
-  const fillRatePct = attempted > 0 ? Math.round((totalSettled / attempted) * 1000) / 10 : 100;
-
   const liqField = formatLiquidityField(input.liquidity);
   const hasIssue = liqField.hasWarning || input.failedOrReviewCount > 0;
   const color = hasIssue ? 0xf59e0b : 0x6366f1;
 
-  let largestText = "No settled swaps in the last 24 hours";
+  const partnerPart =
+    input.totalPartnerFeesUsd > 0
+      ? ` (+${formatFeeUsd(input.totalPartnerFeesUsd)} partner)`
+      : "";
+
+  let largestLine = "Largest: None";
   if (input.largestSwap) {
     const ls = input.largestSwap;
-    const modeTag =
-      ls.mode === "INTERNAL_POOL" ? "⚡ Pool" : ls.mode === "DIRECT" ? "🔗 Direct" : "🌐 Solver";
-    const inAmt = formatTrimmedAmount(ls.amountInFormatted, 6);
-    const outAmt = formatTrimmedAmount(ls.amountOutFormatted, 6);
+    const inAmt = formatTrimmedAmount(ls.amountInFormatted, ls.fromSymbol);
+    const outAmt = formatTrimmedAmount(ls.amountOutFormatted, ls.toSymbol);
     const txPart = ls.explorerUrl ? ` · [Tx](${ls.explorerUrl})` : "";
-    largestText = `**${inAmt} ${ls.fromSymbol} → ${outAmt} ${ls.toSymbol}** (~$${ls.usd.toFixed(2)}) · ${modeTag} · \`${ls.swapId}\`${txPart}`;
+    largestLine = `Largest: **${inAmt} ${ls.fromSymbol} → ${outAmt} ${ls.toSymbol}** ($${ls.usd.toFixed(2)})${txPart}`;
   }
 
-  const topPairsText =
-    input.topPairs.length > 0
-      ? input.topPairs
-          .slice(0, 3)
-          .map(
-            (p, idx) =>
-              `${idx + 1}. **${p.pair}** — $${p.volumeUsd.toFixed(2)} (${p.count} ${p.count === 1 ? "swap" : "swaps"})`
-          )
-          .join("\n")
-      : "No pair activity in the last 24 hours";
+  const lines = [
+    `Volume: **$${input.totalVolumeUsd.toFixed(2)}** (${totalSettled} ${totalSettled === 1 ? "swap" : "swaps"})`,
+    `Earned: **${formatFeeUsd(input.totalZkpayFeesUsd)}**${partnerPart}`,
+    largestLine,
+  ];
 
-  const healthTail = [
-    `✅ ${fillRatePct}% fill`,
-    `↩️ ${input.refundedCount} refund`,
-    ...(input.inFlightCount > 0 ? [`⏳ ${input.inFlightCount} active`] : []),
-    ...(input.failedOrReviewCount > 0 ? [`⚠️ ${input.failedOrReviewCount} issue`] : []),
-  ].join(" · ");
+  const issueParts: string[] = [];
+  if (input.refundedCount > 0) issueParts.push(`${input.refundedCount} refunded`);
+  if (input.failedOrReviewCount > 0) issueParts.push(`⚠️ ${input.failedOrReviewCount} failed`);
+  if (issueParts.length > 0) {
+    lines.push(`Alerts: ${issueParts.join(" · ")}`);
+  }
 
   return {
     embeds: [
       {
-        title: `📊 ZkPay Daily 24h Review — ${input.dayKey}`,
+        title: `Daily Summary · ${input.dayKey}`,
+        description: lines.join("\n"),
         color,
         fields: [
-          {
-            name: "24h Settled Volume",
-            value: `**$${input.totalVolumeUsd.toFixed(2)}**\n${totalSettled} ${totalSettled === 1 ? "swap" : "swaps"} · Avg $${avgSwapUsd.toFixed(2)}`,
-            inline: true,
-          },
-          {
-            name: "24h Fees Earned",
-            value: `**ZkPay: $${input.totalZkpayFeesUsd.toFixed(4)}**\nPartner: $${input.totalPartnerFeesUsd.toFixed(4)}`,
-            inline: true,
-          },
-          {
-            name: "Routes & Reliability",
-            value: `⚡ Pool: ${input.poolSettled} ($${input.poolVolumeUsd.toFixed(2)})\n🌐 Solver: ${input.solverSettled} · 🔗 Direct: ${input.directSettled}\n${healthTail}`,
-            inline: true,
-          },
-          {
-            name: "🏆 Largest Transaction (24h)",
-            value: largestText,
-            inline: false,
-          },
-          {
-            name: "🔥 Top Pairs (24h)",
-            value: topPairsText,
-            inline: false,
-          },
           {
             name: liqField.title,
             value: liqField.value,
             inline: false,
           },
         ],
-        footer: {
-          text: "ZkPay Daily 24h Digest · Auto-sent daily at 00:00 UTC (05:30 IST)",
-        },
-        timestamp: new Date().toISOString(),
       },
     ],
   };
