@@ -200,17 +200,17 @@ export function evaluatePartnerBalanceWithPrices(
  * reconstructs remaining coin balances from `partner_fee_credits` scaled by unwithdrawn share.
  */
 export async function hydratePartnerTokenBalancesIfMissing<T extends PartnerBalanceRecord>(
-  db: any,
+  db: NonNullable<Awaited<ReturnType<typeof getMongoDb>>>,
   record: T
 ): Promise<T> {
   if (record.tokenBalances && typeof record.tokenBalances === "object") {
     return record;
   }
   const credits = (await db
-    .collection("partner_fee_credits")
-    .find({ partnerUserId: record.userId })
+    .collection<PartnerFeeCreditRecord>("partner_fee_credits")
+    .find({ partnerUserId: record.userId } as any)
     .toArray()
-    .catch(() => [])) as PartnerFeeCreditRecord[];
+    .catch((): PartnerFeeCreditRecord[] => [])) as PartnerFeeCreditRecord[];
 
   const creditSums: Record<string, number> = {};
   for (const c of credits) {
@@ -252,7 +252,7 @@ export async function hydratePartnerTokenBalancesIfMissing<T extends PartnerBala
 }
 
 async function fetchLiveAndFallbackPricesForPartner(
-  db: any,
+  db: Awaited<ReturnType<typeof getMongoDb>>,
   userId: string,
   symbols: string[]
 ): Promise<{ livePrices: Record<string, number>; fallbackRates: Record<string, number> }> {
@@ -271,12 +271,12 @@ async function fetchLiveAndFallbackPricesForPartner(
   const missing = unique.filter((s) => !(livePrices[s] > 0));
   if (missing.length > 0 && db) {
     const recentCredits = (await db
-      .collection("partner_fee_credits")
-      .find({ partnerUserId: userId, fromAsset: { $in: missing } })
+      .collection<PartnerFeeCreditRecord>("partner_fee_credits")
+      .find({ partnerUserId: userId, fromAsset: { $in: missing } } as any)
       .sort({ settledAt: -1 })
       .limit(20)
       .toArray()
-      .catch(() => [])) as PartnerFeeCreditRecord[];
+      .catch((): PartnerFeeCreditRecord[] => [])) as PartnerFeeCreditRecord[];
     for (const c of recentCredits) {
       const sym = sanitizeSymbolKey(c.fromAsset);
       if (!fallbackRates[sym] && Number(c.usdRate) > 0) {
@@ -861,7 +861,7 @@ export async function listPartnerPayoutRequests(userId: string): Promise<Partner
  */
 export async function listPartnerFeeCredits(userId: string, limit = 50): Promise<PartnerFeeCreditRecord[]> {
   let list: PartnerFeeCreditRecord[] = [];
-  let db: any = null;
+  let db: Awaited<ReturnType<typeof getMongoDb>> = null;
   try {
     db = await getMongoDb();
     if (db) {

@@ -304,9 +304,10 @@ export async function GET(req: Request) {
     const livePrices: Record<string, number> = Object.fromEntries(priceEntries);
 
     if (db && balanceRecords.length > 0) {
+      const activeDb = db;
       balanceRecords = await Promise.all(
         balanceRecords.map(async (b) => {
-          const hydrated = await hydratePartnerTokenBalancesIfMissing(db, b);
+          const hydrated = await hydratePartnerTokenBalancesIfMissing(activeDb, b);
           return evaluatePartnerBalanceWithPrices(hydrated, livePrices);
         })
       );
