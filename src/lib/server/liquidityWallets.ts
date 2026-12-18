@@ -14,6 +14,7 @@ import { encodeBase58, decodeBase58 } from "./proxyWallets";
 import {
   getEvmRpcConfig,
   getResilientPublicClientForChain,
+  getSecondaryPolygonPublicClient,
   fetchResilientSolanaRpc,
 } from "./rpcConfig";
 import {
@@ -32,7 +33,10 @@ import {
 } from "./liquidityConfig";
 import { getTreasuryAddressForChain } from "@/lib/constants";
 import { getMongoDb, isMongoConfigured } from "./mongodb";
-import { getActiveReservedLiquidityByAsset } from "./proxySwapStore";
+import {
+  getActiveReservedLiquidityByAsset,
+  getPendingInternalSweeps,
+} from "./proxySwapStore";
 import { getLiveTokenPriceUsd } from "./priceService";
 import {
   sendResilientErc20Transfer,
@@ -227,7 +231,42 @@ export interface AssetLiquidityStatus {
   gasSymbol: string;
   gasBalanceFormatted: string;
   gasHealthy: boolean;
+  staleRpcFallback?: boolean;
   error?: string;
+}
+
+const LAST_KNOWN_BALANCE_TTL_MS = 10 * 60_000;
+const lastKnownGoodStatus = new Map<
+  PoolAssetDefinition["assetKey"],
+  { status: AssetLiquidityStatus; savedAt: number }
+>();
+
+function rememberGoodStatus(status: AssetLiquidityStatus): AssetLiquidityStatus {
+  lastKnownGoodStatus.set(status.assetKey, { status, savedAt: Date.now() });
+  return status;
+}
+
+function recoverFromLastKnownGood(
+  assetKey: PoolAssetDefinition["assetKey"],
+  address: string,
+  paused: boolean,
+  priceUsd: number,
+  errorMsg: string
+): AssetLiquidityStatus | null {
+  const prev = lastKnownGoodStatus.get(assetKey);
+  if (!prev || Date.now() - prev.savedAt > LAST_KNOWN_BALANCE_TTL_MS) return null;
+  if ((prev.status.address || "").toLowerCase() !== address.toLowerCase()) return null;
+  const onChainNum = Number(prev.status.onChainBalanceFormatted || 0);
+  const availNum = Number(prev.status.availableFormatted || 0);
+  return {
+    ...prev.status,
+    paused,
+    priceUsd,
+    totalUsd: Math.round(onChainNum * priceUsd * 100) / 100,
+    availableUsd: Math.round(availNum * priceUsd * 100) / 100,
+    staleRpcFallback: true,
+    error: errorMsg,
+  };
 }
 
 function parseHumanToAtomic(humanStr: string, decimals: number): bigint {
@@ -300,17 +339,33 @@ export async function getLiquidityBalances(): Promise<Record<PoolAssetDefinition
 
       try {
         const publicClient = getResilientPublicClientForChain("polygon");
-        const [usdtRaw, polRaw] = await Promise.all([
-          publicClient
-            .readContract({
+        const readUsdt = async (): Promise<bigint> => {
+          try {
+            return (await publicClient.readContract({
               address: def.tokenAddress!,
               abi: ERC20_BALANCE_ABI,
               functionName: "balanceOf",
-              args: [w.address],
-            })
-            .catch(() => 0n) as Promise<bigint>,
-          publicClient.getBalance({ address: w.address }).catch(() => 0n),
-        ]);
+              args: [w.address!],
+            })) as bigint;
+          } catch {
+            const secondary = getSecondaryPolygonPublicClient();
+            return (await secondary.readContract({
+              address: def.tokenAddress!,
+              abi: ERC20_BALANCE_ABI,
+              functionName: "balanceOf",
+              args: [w.address!],
+            })) as bigint;
+          }
+        };
+        const readPol = async (): Promise<bigint> => {
+          try {
+            return await publicClient.getBalance({ address: w.address! });
+          } catch {
+            const secondary = getSecondaryPolygonPublicClient();
+            return await secondary.getBalance({ address: w.address! });
+          }
+        };
+        const [usdtRaw, polRaw] = await Promise.all([readUsdt(), readPol()]);
 
         const deductions = reservedAtomic + minReserveAtomic;
         const availableAtomic = usdtRaw > deductions ? usdtRaw - deductions : 0n;
@@ -319,7 +374,7 @@ export async function getLiquidityBalances(): Promise<Record<PoolAssetDefinition
         // 0.03 POL covers multiple 90k gas Polygon transfers at 35-50 gwei
         const gasHealthy = polRaw >= parseUnits("0.03", 18);
 
-        return {
+        return rememberGoodStatus({
           assetKey: def.assetKey,
           chain: def.chain,
           symbol: def.symbol,
@@ -345,8 +400,11 @@ export async function getLiquidityBalances(): Promise<Record<PoolAssetDefinition
           gasSymbol: "POL",
           gasBalanceFormatted: Number(formatUnits(polRaw, 18)).toFixed(4),
           gasHealthy,
-        };
+        });
       } catch (err: any) {
+        const errMsg = err?.message || "Failed querying Polygon RPC";
+        const fallbackStatus = recoverFromLastKnownGood(def.assetKey, w.address, paused, priceUsd, errMsg);
+        if (fallbackStatus) return fallbackStatus;
         return {
           assetKey: def.assetKey,
           chain: def.chain,
@@ -426,7 +484,7 @@ export async function getLiquidityBalances(): Promise<Record<PoolAssetDefinition
         const availNum = Number(formatUnits(availableAtomic, def.decimals));
         const gasHealthy = lamports > rentFloor + 50_000n;
 
-        return {
+        return rememberGoodStatus({
           assetKey: def.assetKey,
           chain: def.chain,
           symbol: def.symbol,
@@ -452,8 +510,11 @@ export async function getLiquidityBalances(): Promise<Record<PoolAssetDefinition
           gasSymbol: "SOL",
           gasBalanceFormatted: onChainNum.toFixed(4),
           gasHealthy,
-        };
+        });
       } catch (err: any) {
+        const errMsg = err?.message || "Failed querying Solana RPC";
+        const fallbackStatus = recoverFromLastKnownGood(def.assetKey, w.address, paused, priceUsd, errMsg);
+        if (fallbackStatus) return fallbackStatus;
         return {
           assetKey: def.assetKey,
           chain: def.chain,
@@ -529,7 +590,7 @@ export async function getLiquidityBalances(): Promise<Record<PoolAssetDefinition
       const availNum = Number(formatUnits(availableAtomic, def.decimals));
       const gasHealthy = ltcBal.balanceSatoshis > LTC_DUST_THRESHOLD_SATOSHIS + minerBuffer;
 
-      return {
+      return rememberGoodStatus({
         assetKey: def.assetKey,
         chain: def.chain,
         symbol: def.symbol,
@@ -555,8 +616,11 @@ export async function getLiquidityBalances(): Promise<Record<PoolAssetDefinition
         gasSymbol: "LTC",
         gasBalanceFormatted: onChainNum.toFixed(4),
         gasHealthy,
-      };
+      });
     } catch (err: any) {
+      const errMsg = err?.message || "Failed querying Litecoin indexer";
+      const fallbackStatus = recoverFromLastKnownGood(def.assetKey, w.address, paused, priceUsd, errMsg);
+      if (fallbackStatus) return fallbackStatus;
       return {
         assetKey: def.assetKey,
         chain: def.chain,
@@ -599,6 +663,77 @@ export async function getLiquidityBalances(): Promise<Record<PoolAssetDefinition
     "sol:SOL": solStatus,
     "polygon:USDT": usdtStatus,
   };
+}
+
+export interface InTransitPoolSweepSummary {
+  totalInTransitUsd: number;
+  pendingCount: number;
+  byAsset: Record<
+    PoolAssetDefinition["assetKey"],
+    { tokens: number; usd: number; count: number }
+  >;
+}
+
+/**
+ * Sums settled INTERNAL_POOL deposits that are currently sitting in single-use proxy wallets
+ * awaiting sweep confirmation (`sweepStatus === "PENDING_SWEEP"`), so total pool equity never
+ * temporarily drops during the 15-120s window between payout and sweep confirmation.
+ */
+export async function getInTransitPoolSweepBalances(
+  pricesHint?: Partial<Record<"LTC" | "SOL" | "USDT", number>>
+): Promise<InTransitPoolSweepSummary> {
+  const empty: InTransitPoolSweepSummary = {
+    totalInTransitUsd: 0,
+    pendingCount: 0,
+    byAsset: {
+      "ltc:LTC": { tokens: 0, usd: 0, count: 0 },
+      "sol:SOL": { tokens: 0, usd: 0, count: 0 },
+      "polygon:USDT": { tokens: 0, usd: 0, count: 0 },
+    },
+  };
+
+  try {
+    const pending = await getPendingInternalSweeps(50);
+    if (!pending || pending.length === 0) return empty;
+
+    const [ltcP, solP] = await Promise.all([
+      pricesHint?.LTC && pricesHint.LTC > 0 ? pricesHint.LTC : getLiveTokenPriceUsd("LTC").catch(() => 0),
+      pricesHint?.SOL && pricesHint.SOL > 0 ? pricesHint.SOL : getLiveTokenPriceUsd("SOL").catch(() => 0),
+    ]);
+    const priceByKey: Record<PoolAssetDefinition["assetKey"], number> = {
+      "ltc:LTC": ltcP || 0,
+      "sol:SOL": solP || 0,
+      "polygon:USDT": pricesHint?.USDT || 1,
+    };
+
+    for (const o of pending) {
+      const originDef = resolvePoolAsset(o.originAssetId, o.chain);
+      if (!originDef) continue;
+      let tokens = Number.parseFloat(o.totalAmountFormatted || "");
+      if (!Number.isFinite(tokens) || tokens <= 0) {
+        try {
+          tokens = Number(formatUnits(BigInt(o.totalAmountIn || "0"), originDef.decimals));
+        } catch {
+          tokens = 0;
+        }
+      }
+      if (!Number.isFinite(tokens) || tokens <= 0) continue;
+
+      const usd = tokens * (priceByKey[originDef.assetKey] || 0);
+      const bucket = empty.byAsset[originDef.assetKey];
+      bucket.tokens = Math.round((bucket.tokens + tokens) * 1_000_000) / 1_000_000;
+      bucket.usd = Math.round((bucket.usd + usd) * 100) / 100;
+      bucket.count += 1;
+      empty.pendingCount += 1;
+      empty.totalInTransitUsd += usd;
+    }
+
+    empty.totalInTransitUsd = Math.round(empty.totalInTransitUsd * 100) / 100;
+    return empty;
+  } catch (err) {
+    console.warn("[LiquidityWallets] getInTransitPoolSweepBalances warning:", err);
+    return empty;
+  }
 }
 
 /**

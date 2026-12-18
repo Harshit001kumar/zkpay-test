@@ -916,6 +916,13 @@ export async function sweepLtcDeposit(params: {
   console.log(`[LTC] Broadcasting raw transaction: ${rawTxHex.slice(0, 100)}...`);
   const txid = await broadcastLtcTransaction(rawTxHex);
   invalidateLtcAddressCache(proxyAddress);
+  invalidateLtcAddressCache(solverAddress);
+  if (treasuryAddress && treasuryAddress !== solverAddress) {
+    invalidateLtcAddressCache(treasuryAddress);
+  }
+  if (partnerAddress) {
+    invalidateLtcAddressCache(partnerAddress);
+  }
   cacheRawTxBuffer(txid, Buffer.from(rawTxHex, "hex"));
   console.log(`[LTC] ✓ Broadcast success, txid: ${txid}`);
   return txid;

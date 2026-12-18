@@ -2,7 +2,15 @@ import { formatUnits } from "viem";
 import { normalizeChain, SWAP_ALLOWED_TOKENS } from "@/lib/constants";
 import { toPublicAssetId } from "./upstreamAssets";
 import { getMongoDb } from "./mongodb";
-import { getLiquidityBalances } from "./liquidityWallets";
+import {
+  getLiquidityBalances,
+  getInTransitPoolSweepBalances,
+  type InTransitPoolSweepSummary,
+} from "./liquidityWallets";
+import {
+  getOrRecordLiquidityAttribution24h,
+  type LiquidityAttribution24h,
+} from "./liquidityAttribution";
 import { getLiveTokenPriceUsd } from "./priceService";
 import { getExplorerTxUrl } from "./proxyForwarder";
 import type { ProxySwapOrder } from "./proxySwapStore";
@@ -17,10 +25,16 @@ const MAX_MEM_DEDUPE = 2_000;
 
 const notifiedSwapIds = new Set<string>();
 let cachedLiquidity: { data: LiquiditySnapshotMap; fetchedAt: number } | null = null;
+let cachedInTransit: { data: InTransitPoolSweepSummary; fetchedAt: number } | null = null;
 let inflightLiquidity: Promise<LiquiditySnapshotMap | null> | null = null;
 let lastDailySentDayKey: string | null = null;
 let lastDailyAttemptAt = 0;
 const DAILY_RETRY_COOLDOWN_MS = 5 * 60_000;
+
+export function invalidateDiscordLiquidityCache(): void {
+  cachedLiquidity = null;
+  cachedInTransit = null;
+}
 
 export function getConfiguredDiscordWebhookUrl(rawOverride?: string): string | null {
   let raw = (rawOverride ?? process.env.DISCORD_WEBHOOK_URL ?? "").trim();
@@ -114,6 +128,11 @@ function formatFeeUsd(usd: number): string {
   return `$${usd.toFixed(4).replace(/0{1,2}$/, "")}`;
 }
 
+function formatSignedUsd(usd: number): string {
+  if (!Number.isFinite(usd) || Math.abs(usd) < 0.005) return "$0.00";
+  return usd >= 0 ? `+$${usd.toFixed(2)}` : `-$${Math.abs(usd).toFixed(2)}`;
+}
+
 function sanitizeExplorerUrl(
   rawUrl?: string | null,
   destChain?: string,
@@ -158,6 +177,32 @@ export async function getCachedLiquiditySnapshot(
     });
 
   return inflightLiquidity;
+}
+
+export async function getCachedInTransitSweeps(
+  liquidity?: LiquiditySnapshotMap | null,
+  nowMs = Date.now()
+): Promise<InTransitPoolSweepSummary> {
+  if (cachedInTransit && nowMs - cachedInTransit.fetchedAt < LIQUIDITY_CACHE_TTL_MS) {
+    return cachedInTransit.data;
+  }
+  const data = await getInTransitPoolSweepBalances({
+    LTC: liquidity?.["ltc:LTC"]?.priceUsd || 0,
+    SOL: liquidity?.["sol:SOL"]?.priceUsd || 0,
+    USDT: 1,
+  }).catch(
+    (): InTransitPoolSweepSummary => ({
+      totalInTransitUsd: 0,
+      pendingCount: 0,
+      byAsset: {
+        "ltc:LTC": { tokens: 0, usd: 0, count: 0 },
+        "sol:SOL": { tokens: 0, usd: 0, count: 0 },
+        "polygon:USDT": { tokens: 0, usd: 0, count: 0 },
+      },
+    })
+  );
+  cachedInTransit = { data, fetchedAt: Date.now() };
+  return data;
 }
 
 async function claimDiscordNotification(
@@ -215,9 +260,13 @@ export interface SwapDiscordSummaryInput {
   recipient: string;
   explorerUrl: string | null;
   liquidity: LiquiditySnapshotMap | null;
+  inTransitUsd?: number;
 }
 
-function formatLiquidityField(liquidity: LiquiditySnapshotMap | null): {
+function formatLiquidityField(
+  liquidity: LiquiditySnapshotMap | null,
+  inTransitUsd = 0
+): {
   title: string;
   value: string;
   hasWarning: boolean;
@@ -236,7 +285,7 @@ function formatLiquidityField(liquidity: LiquiditySnapshotMap | null): {
     { label: "USDT", item: liquidity["polygon:USDT"] },
   ];
 
-  let totalAvailUsd = 0;
+  let totalActualUsd = 0;
   let hasWarning = false;
   const lines: string[] = [];
 
@@ -246,8 +295,8 @@ function formatLiquidityField(liquidity: LiquiditySnapshotMap | null): {
       lines.push(`${label}: Unconfigured`);
       continue;
     }
-    const usd = Number(item.availableUsd || 0);
-    totalAvailUsd += usd;
+    const actualUsd = Number(item.totalUsd ?? item.availableUsd ?? 0);
+    totalActualUsd += actualUsd;
 
     const flags: string[] = [];
     if (item.paused) flags.push("Paused");
@@ -255,17 +304,25 @@ function formatLiquidityField(liquidity: LiquiditySnapshotMap | null): {
       flags.push("⚠️ Low gas");
       hasWarning = true;
     }
-    if (usd < LOW_LIQUIDITY_USD_THRESHOLD) {
+    if (actualUsd < LOW_LIQUIDITY_USD_THRESHOLD) {
       flags.push("⚠️ Low");
       hasWarning = true;
     }
     const suffix = flags.length > 0 ? ` · ${flags.join(" · ")}` : "";
-    const availAmt = formatTrimmedAmount(item.availableFormatted, item.symbol);
-    lines.push(`${label}: ${availAmt} ($${usd.toFixed(2)})${suffix}`);
+    const actualTokens = formatTrimmedAmount(
+      item.onChainBalanceFormatted ?? item.availableFormatted,
+      item.symbol
+    );
+    lines.push(`${label}: ${actualTokens} ($${actualUsd.toFixed(2)})${suffix}`);
+  }
+
+  const cleanInTransit = Math.max(0, Number(inTransitUsd || 0));
+  if (cleanInTransit >= 0.01) {
+    lines.push(`Sweeping: +$${cleanInTransit.toFixed(2)}`);
   }
 
   return {
-    title: `Liquidity · $${totalAvailUsd.toFixed(2)}`,
+    title: `Liquidity · $${(totalActualUsd + cleanInTransit).toFixed(2)}`,
     value: lines.join("\n"),
     hasWarning,
   };
@@ -279,7 +336,7 @@ export function buildSwapSettledDiscordPayload(input: SwapDiscordSummaryInput) {
       ? "Direct"
       : "Solver";
 
-  const liqField = formatLiquidityField(input.liquidity);
+  const liqField = formatLiquidityField(input.liquidity, input.inTransitUsd);
   const color = liqField.hasWarning
     ? 0xf59e0b
     : input.mode === "INTERNAL_POOL"
@@ -361,6 +418,7 @@ export async function notifyProxySwapSettledToDiscord(
       getCachedLiquiditySnapshot(),
       getLiveTokenPriceUsd(originMeta.symbol).catch(() => 0),
     ]);
+    const inTransit = await getCachedInTransitSweeps(liquidity);
 
     const poolOriginPrice =
       originMeta.symbol === "LTC"
@@ -417,6 +475,7 @@ export async function notifyProxySwapSettledToDiscord(
       recipient: order.recipient,
       explorerUrl,
       liquidity,
+      inTransitUsd: inTransit.totalInTransitUsd,
     });
 
     return await postDiscordWebhook(webhookUrl, payload);
@@ -449,6 +508,7 @@ export async function notifyDirectSwapSettledToDiscord(
       getCachedLiquiditySnapshot(),
       getLiveTokenPriceUsd(originMeta.symbol).catch(() => 0),
     ]);
+    const inTransit = await getCachedInTransitSweeps(liquidity);
 
     const totalInNum =
       Number.parseFloat(order.totalAmountFormatted || "") ||
@@ -479,6 +539,7 @@ export async function notifyDirectSwapSettledToDiscord(
       recipient: order.recipient,
       explorerUrl,
       liquidity,
+      inTransitUsd: inTransit.totalInTransitUsd,
     });
 
     return await postDiscordWebhook(webhookUrl, payload);
@@ -516,11 +577,13 @@ export interface DailyReviewSummaryInput {
   largestSwap: DailyReviewLargestSwap | null;
   topPairs: Array<{ pair: string; volumeUsd: number; count: number }>;
   liquidity: LiquiditySnapshotMap | null;
+  inTransitUsd?: number;
+  attribution?: LiquidityAttribution24h | null;
 }
 
 export function buildDailyReviewDiscordPayload(input: DailyReviewSummaryInput) {
   const totalSettled = input.poolSettled + input.solverSettled + input.directSettled;
-  const liqField = formatLiquidityField(input.liquidity);
+  const liqField = formatLiquidityField(input.liquidity, input.inTransitUsd);
   const hasIssue = liqField.hasWarning || input.failedOrReviewCount > 0;
   const color = hasIssue ? 0xf59e0b : 0x6366f1;
 
@@ -541,8 +604,18 @@ export function buildDailyReviewDiscordPayload(input: DailyReviewSummaryInput) {
   const lines = [
     `Volume: **$${input.totalVolumeUsd.toFixed(2)}** (${totalSettled} ${totalSettled === 1 ? "swap" : "swaps"})`,
     `Earned: **${formatFeeUsd(input.totalZkpayFeesUsd)}**${partnerPart}`,
-    largestLine,
   ];
+
+  if (input.attribution?.hasBaseline) {
+    const a = input.attribution;
+    const extPart =
+      Math.abs(a.externalFlowUsd) >= 0.05 ? ` · Top-up ${formatSignedUsd(a.externalFlowUsd)}` : "";
+    lines.push(
+      `Pool 24h: **${formatSignedUsd(a.totalChangeUsd)}** (Swaps ${formatSignedUsd(a.swapProfitUsd)} · Market ${formatSignedUsd(a.marketPriceDriftUsd)}${extPart})`
+    );
+  }
+
+  lines.push(largestLine);
 
   const issueParts: string[] = [];
   if (input.refundedCount > 0) issueParts.push(`${input.refundedCount} refunded`);
@@ -788,6 +861,15 @@ export async function maybeSendDailyDiscordReview(nowMs = Date.now()): Promise<b
     }
 
     const topPairs = Array.from(pairMap.values()).sort((a, b) => b.volumeUsd - a.volumeUsd);
+    const inTransit = await getCachedInTransitSweeps(liquidity, nowMs);
+    const attribution = liquidity
+      ? await getOrRecordLiquidityAttribution24h({
+          balances: liquidity,
+          inTransit,
+          nowMs,
+        }).catch(() => null)
+      : null;
+
     const payload = buildDailyReviewDiscordPayload({
       dayKey,
       totalVolumeUsd,
@@ -805,6 +887,8 @@ export async function maybeSendDailyDiscordReview(nowMs = Date.now()): Promise<b
       largestSwap,
       topPairs,
       liquidity,
+      inTransitUsd: inTransit.totalInTransitUsd,
+      attribution,
     });
 
     const sent = await postDiscordWebhook(webhookUrl, payload);
@@ -827,6 +911,7 @@ export async function maybeSendDailyDiscordReview(nowMs = Date.now()): Promise<b
 export function __resetDiscordNotifierTestState(): void {
   notifiedSwapIds.clear();
   cachedLiquidity = null;
+  cachedInTransit = null;
   inflightLiquidity = null;
   lastDailySentDayKey = null;
   lastDailyAttemptAt = 0;

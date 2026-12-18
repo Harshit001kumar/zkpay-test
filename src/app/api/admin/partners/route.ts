@@ -6,6 +6,8 @@ import { listAllApiKeys } from "@/lib/server/apiKeysStore";
 import {
   reconcilePartnerSwaps,
   listAdminPayoutRequests,
+  hydratePartnerTokenBalancesIfMissing,
+  evaluatePartnerBalanceWithPrices,
   PartnerBalanceRecord,
   PartnerFeeCreditRecord,
 } from "@/lib/server/partnerBalanceStore";
@@ -295,11 +297,29 @@ export async function GET(req: Request) {
     }
 
     // Pre-fetch live USD prices for all supported assets
-    const symbols = ["USDC", "USDT", "SOL", "ETH", "BNB", "POL", "LTC", "BTC"];
+    const symbols = ["USDC", "USDT", "SOL", "ETH", "BNB", "POL", "LTC", "BTC", "TRX"];
     const priceEntries = await Promise.all(
       symbols.map(async (sym) => [sym, await getLiveTokenPriceUsd(sym)] as const)
     );
     const livePrices: Record<string, number> = Object.fromEntries(priceEntries);
+
+    if (db && balanceRecords.length > 0) {
+      balanceRecords = await Promise.all(
+        balanceRecords.map(async (b) => {
+          const hydrated = await hydratePartnerTokenBalancesIfMissing(db, b);
+          return evaluatePartnerBalanceWithPrices(hydrated, livePrices);
+        })
+      );
+    }
+    creditRecords = creditRecords.map((c) => {
+      const sym = (c.fromAsset || "").trim().toUpperCase();
+      const liveP = livePrices[sym];
+      const tokNum = Number.parseFloat(c.humanTokenAmount || "0");
+      if (liveP > 0 && Number.isFinite(tokNum) && tokNum > 0) {
+        return { ...c, usdRate: liveP, feeUsd: Math.round(tokNum * liveP * 10000) / 10000 };
+      }
+      return c;
+    });
 
     // Map credit by swapId for exact historical USD rate lookup
     const creditBySwapId = new Map<string, PartnerFeeCreditRecord>();
@@ -428,7 +448,9 @@ export async function GET(req: Request) {
       const { symbol, decimals } = resolveCanonicalAsset(ord);
       const credit = creditBySwapId.get(ord.swapId);
       const tokenPriceUsd =
-        credit?.usdRate && credit.usdRate > 0 ? credit.usdRate : livePrices[symbol] || 0;
+        livePrices[symbol] && livePrices[symbol] > 0
+          ? livePrices[symbol]
+          : credit?.usdRate || 0;
 
       const isRefunded = Boolean(ord.error && ord.error.toLowerCase().includes("refund"));
       const isSettled = ord.status === "SETTLED" && !isRefunded;
@@ -453,12 +475,12 @@ export async function GET(req: Request) {
         ? Math.round((grossFeeHuman * tokenPriceUsd + payoutFixedUsd) * 10000) / 10000
         : 0;
       const partnerFeeUsd = isSettled
-        ? credit?.feeUsd !== undefined
+        ? partnerFeeHuman > 0 && tokenPriceUsd > 0
+          ? Math.round(partnerFeeHuman * tokenPriceUsd * 10000) / 10000
+          : credit?.feeUsd !== undefined
           ? credit.feeUsd
           : ord.partnerFeeUsd !== undefined
           ? ord.partnerFeeUsd
-          : isPartnerSwap
-          ? Math.round(partnerFeeHuman * tokenPriceUsd * 10000) / 10000
           : 0
         : 0;
       const netZkpayProfitUsd = isSettled

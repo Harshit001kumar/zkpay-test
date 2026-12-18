@@ -3,6 +3,7 @@ import { listApiKeysForUser, ApiKeyRecord } from "./apiKeysStore";
 import { ProxySwapOrder, getProxyOrderBySwapId } from "./proxySwapStore";
 import { DirectSwapOrder, getDirectSwapBySwapId } from "./directSwapStore";
 import { getSwapStatus } from "./swapRouter";
+import { getLiveTokenPriceUsd } from "./priceService";
 
 export {
   type PartnerTxType,
@@ -78,12 +79,28 @@ export async function getPartnerKeysContext(userId: string) {
   return { userKeys, keyIds, keyMap };
 }
 
+async function fetchPricesForSymbols(symbols: string[]): Promise<Record<string, number>> {
+  const prices: Record<string, number> = { USDC: 1, USDT: 1, DAI: 1 };
+  const unique = Array.from(
+    new Set(symbols.map((s) => (s || "").trim().toUpperCase()).filter(Boolean))
+  );
+  await Promise.all(
+    unique.map(async (sym) => {
+      if (sym === "USDC" || sym === "USDT" || sym === "DAI") return;
+      const p = await getLiveTokenPriceUsd(sym).catch(() => 0);
+      if (p > 0) prices[sym] = p;
+    })
+  );
+  return prices;
+}
+
 /**
  * Maps a ProxySwapOrder into a unified PartnerTransaction.
  */
 function mapProxySwapToTx(
   o: ProxySwapOrder,
-  keyMap: Map<string, ApiKeyRecord>
+  keyMap: Map<string, ApiKeyRecord>,
+  livePrices?: Record<string, number>
 ): PartnerTransaction {
   const normStatus = normalizeProxySwapStatus(o.status);
   const keyRec = o.apiKeyId ? keyMap.get(o.apiKeyId) : undefined;
@@ -106,19 +123,24 @@ function mapProxySwapToTx(
 
   const partnerFeeFormatted =
     normStatus === "COMPLETED" ? formatAtomicToHuman(rawPartnerFeeAtomic, decimals) : "0";
-  const isUsdPegged = (o.fromAsset || "").toUpperCase().includes("USD");
+  const upperSym = (o.fromAsset || "").trim().toUpperCase();
+  const isUsdPegged = upperSym.includes("USD") || upperSym === "DAI";
+  const liveTokenPrice = isUsdPegged ? 1 : Number(livePrices?.[upperSym] || 0);
 
   const amountNumber = parseFloat(o.totalAmountFormatted) || (Number(o.totalAmountIn) / Math.pow(10, decimals));
-  const amountUsdEstimate = isUsdPegged ? amountNumber : amountNumber;
+  const amountUsdEstimate =
+    liveTokenPrice > 0 ? Math.round(amountNumber * liveTokenPrice * 100) / 100 : amountNumber;
   const partnerFeeNumber = normStatus === "COMPLETED" ? parseFloat(partnerFeeFormatted) : 0;
   const partnerFeeUsdEstimate =
     normStatus !== "COMPLETED"
       ? 0
+      : liveTokenPrice > 0 && partnerFeeNumber > 0
+      ? Math.round(partnerFeeNumber * liveTokenPrice * 10000) / 10000
       : typeof o.partnerFeeUsd === "number" && o.partnerFeeUsd > 0
       ? o.partnerFeeUsd
       : isUsdPegged
       ? partnerFeeNumber
-      : partnerFeeNumber;
+      : 0;
 
   const primaryTxHash = o.forwardTxHash || o.depositTxHash || o.feeTxHash || null;
 
@@ -170,7 +192,8 @@ function mapProxySwapToTx(
  */
 function mapDirectSwapToTx(
   o: DirectSwapOrder,
-  keyMap: Map<string, ApiKeyRecord>
+  keyMap: Map<string, ApiKeyRecord>,
+  livePrices?: Record<string, number>
 ): PartnerTransaction {
   const normStatus = normalizeDirectSwapStatus(o.lastKnownStatus);
   const keyRec = o.apiKeyId ? keyMap.get(o.apiKeyId) : undefined;
@@ -178,6 +201,10 @@ function mapDirectSwapToTx(
 
   const decimals = getDecimalsForAsset(o.originAssetId, o.fromAsset);
   const amountNumber = parseFloat(o.totalAmountFormatted) || (Number(o.totalAmountIn) / Math.pow(10, decimals));
+  const upperSym = (o.fromAsset || "").trim().toUpperCase();
+  const liveTokenPrice = upperSym.includes("USD") ? 1 : Number(livePrices?.[upperSym] || 0);
+  const amountUsdEstimate =
+    liveTokenPrice > 0 ? Math.round(amountNumber * liveTokenPrice * 100) / 100 : amountNumber;
 
   return {
     id: o.swapId,
@@ -189,7 +216,7 @@ function mapDirectSwapToTx(
     rawStatus: o.lastKnownStatus || "PENDING_DEPOSIT",
     amount: `${o.totalAmountFormatted} ${o.fromAsset}`,
     currency: o.fromAsset,
-    amountUsdEstimate: amountNumber,
+    amountUsdEstimate,
     partnerFeeAmount: null,
     partnerFeeCurrency: null,
     partnerFeeUsdEstimate: 0,
@@ -261,9 +288,14 @@ export async function getPartnerMetrics(
       db.collection<DirectSwapOrder>("direct_swap_orders").find(swapFilter).toArray(),
     ]);
 
+    const livePrices = await fetchPricesForSymbols([
+      ...proxySwaps.map((o) => o.fromAsset),
+      ...directSwaps.map((o) => o.fromAsset),
+    ]);
+
     allTx = [
-      ...proxySwaps.map((o) => mapProxySwapToTx(o, keyMap)),
-      ...directSwaps.map((o) => mapDirectSwapToTx(o, keyMap)),
+      ...proxySwaps.map((o) => mapProxySwapToTx(o, keyMap, livePrices)),
+      ...directSwaps.map((o) => mapDirectSwapToTx(o, keyMap, livePrices)),
     ];
   }
 
@@ -358,9 +390,14 @@ export async function getPartnerTransactions(params: {
       db.collection<DirectSwapOrder>("direct_swap_orders").find(swapFilter).sort({ createdAt: -1 }).limit(500).toArray(),
     ]);
 
+    const livePrices = await fetchPricesForSymbols([
+      ...proxySwaps.map((o: ProxySwapOrder) => o.fromAsset),
+      ...directSwaps.map((o: DirectSwapOrder) => o.fromAsset),
+    ]);
+
     allTx = [
-      ...proxySwaps.map((o: ProxySwapOrder) => mapProxySwapToTx(o, keyMap)),
-      ...directSwaps.map((o: DirectSwapOrder) => mapDirectSwapToTx(o, keyMap)),
+      ...proxySwaps.map((o: ProxySwapOrder) => mapProxySwapToTx(o, keyMap, livePrices)),
+      ...directSwaps.map((o: DirectSwapOrder) => mapDirectSwapToTx(o, keyMap, livePrices)),
     ];
   }
 
@@ -416,7 +453,8 @@ export async function getPartnerTransactionDetail(
       } catch {}
     }
 
-    return mapProxySwapToTx(proxy, keyMap);
+    const livePrices = await fetchPricesForSymbols([proxy.fromAsset]);
+    return mapProxySwapToTx(proxy, keyMap, livePrices);
   }
 
   // 2. Check Direct Swap
@@ -433,7 +471,8 @@ export async function getPartnerTransactionDetail(
       } catch {}
     }
 
-    return mapDirectSwapToTx(direct, keyMap);
+    const livePrices = await fetchPricesForSymbols([direct.fromAsset]);
+    return mapDirectSwapToTx(direct, keyMap, livePrices);
   }
 
   return null;

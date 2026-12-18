@@ -7,7 +7,11 @@ import {
   getRecentLiquidityTransfers,
   resolvePoolAsset,
 } from "@/lib/server/liquidityConfig";
-import { getLiquidityBalances } from "@/lib/server/liquidityWallets";
+import {
+  getLiquidityBalances,
+  getInTransitPoolSweepBalances,
+} from "@/lib/server/liquidityWallets";
+import { getOrRecordLiquidityAttribution24h } from "@/lib/server/liquidityAttribution";
 import { getMongoDb } from "@/lib/server/mongodb";
 import { getRecentProxyOrders, type ProxySwapOrder } from "@/lib/server/proxySwapStore";
 import { getLiveTokenPriceUsd } from "@/lib/server/priceService";
@@ -263,6 +267,17 @@ export async function GET(req: Request) {
       (acc, b) => acc + (b.availableUsd || 0),
       0
     );
+    const inTransit = await getInTransitPoolSweepBalances({
+      LTC: prices.LTC,
+      SOL: prices.SOL,
+      USDT: prices.USDT,
+    });
+    const totalActualFundsUsd = totalLiquidityUsd + inTransit.totalInTransitUsd;
+    const drift24h = await getOrRecordLiquidityAttribution24h({
+      balances,
+      inTransit,
+      spreadBufferBps: config.spreadBufferBps,
+    });
 
     let solverFeesToPoolUsd = 0;
     if (db) {
@@ -287,7 +302,10 @@ export async function GET(req: Request) {
       balances,
       summary: {
         totalLiquidityUsd: Math.round(totalLiquidityUsd * 100) / 100,
+        totalActualFundsUsd: Math.round(totalActualFundsUsd * 100) / 100,
+        inTransitSweepUsd: inTransit.totalInTransitUsd,
         totalAvailableUsd: Math.round(totalAvailableUsd * 100) / 100,
+        drift24h,
         poolSwapsTotal,
         poolSwapsSettled,
         poolSwapsActive,

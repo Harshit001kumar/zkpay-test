@@ -38,7 +38,10 @@ import {
   getExplorerTxUrl,
 } from "./proxyForwarder";
 import { creditPartnerFeeOnSettlement } from "./partnerBalanceStore";
-import { notifyProxySwapSettledToDiscord } from "./discordNotifier";
+import {
+  notifyProxySwapSettledToDiscord,
+  invalidateDiscordLiquidityCache,
+} from "./discordNotifier";
 
 const ERC20_BALANCE_ABI = parseAbi([
   "function balanceOf(address account) view returns (uint256)",
@@ -517,6 +520,7 @@ export async function processInternalLiquidityOrder(
         const sweepRes = await sweepInternalProxyToLiquidityWallet(order);
         const refreshed = (await getProxyOrderBySwapId(order.swapId)) || order;
         if (sweepRes.swept) {
+          invalidateDiscordLiquidityCache();
           await creditPartnerFeeOnSettlement(refreshed).catch((e) =>
             console.warn("[LiquidityEngine] Partner fee settlement credit warning:", e)
           );
@@ -578,6 +582,7 @@ export async function processInternalLiquidityOrder(
       }
       const sweepRes = await sweepInternalProxyToLiquidityWallet(reconciledOrder);
       const refreshed = (await getProxyOrderBySwapId(order.swapId)) || reconciledOrder;
+      invalidateDiscordLiquidityCache();
       if (sweepRes.swept) {
         await creditPartnerFeeOnSettlement(refreshed).catch((e) =>
           console.warn("[LiquidityEngine] Partner fee settlement credit warning:", e)
@@ -1160,6 +1165,7 @@ export async function processInternalLiquidityOrder(
   }
   const sweepRes = await sweepInternalProxyToLiquidityWallet(settledOrder);
   const refreshed = (await getProxyOrderBySwapId(claimed.swapId)) || settledOrder;
+  invalidateDiscordLiquidityCache();
   if (sweepRes.swept) {
     await creditPartnerFeeOnSettlement(refreshed).catch((e) =>
       console.warn("[LiquidityEngine] Partner fee settlement credit warning:", e)

@@ -2837,11 +2837,27 @@ export default function AdminPage() {
                     Total Pool Liquidity
                   </span>
                   <div className="text-2xl font-black text-white">
-                    ${(liquidityData?.summary?.totalLiquidityUsd || 0).toFixed(2)}
+                    ${(
+                      liquidityData?.summary?.totalActualFundsUsd ??
+                      liquidityData?.summary?.totalLiquidityUsd ??
+                      0
+                    ).toFixed(2)}
                   </div>
                   <span className="text-[10px] text-outline block">
                     ${(liquidityData?.summary?.totalAvailableUsd || 0).toFixed(2)} unreserved available
+                    {(liquidityData?.summary?.inTransitSweepUsd || 0) > 0
+                      ? ` • +$${Number(liquidityData.summary.inTransitSweepUsd).toFixed(2)} sweeping`
+                      : ""}
                   </span>
+                  {liquidityData?.summary?.drift24h?.hasBaseline && (
+                    <span className="text-[10px] text-primary/90 block">
+                      {`24h: Swaps ${
+                        liquidityData.summary.drift24h.swapProfitUsd >= 0 ? "+" : "-"
+                      }$${Math.abs(liquidityData.summary.drift24h.swapProfitUsd).toFixed(2)} • Market ${
+                        liquidityData.summary.drift24h.marketPriceDriftUsd >= 0 ? "+" : "-"
+                      }$${Math.abs(liquidityData.summary.drift24h.marketPriceDriftUsd).toFixed(2)}`}
+                    </span>
+                  )}
                 </div>
 
                 <div className="p-4 rounded-xl bg-success/10 border border-success/25 space-y-1">

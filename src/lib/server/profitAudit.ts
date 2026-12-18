@@ -10,6 +10,11 @@ import { getLiveTokenPriceUsd } from "./priceService";
 import { getResilientPublicClientForChain } from "./rpcConfig";
 import { getRelayerAddress } from "./relayer";
 import { getExplorerTxUrl } from "./proxyForwarder";
+import {
+  hydratePartnerTokenBalancesIfMissing,
+  evaluatePartnerBalanceWithPrices,
+  type PartnerBalanceRecord,
+} from "./partnerBalanceStore";
 
 function round4(n: number): number {
   return Math.round(n * 10000) / 10000;
@@ -235,10 +240,15 @@ export async function runProfitAudit(options?: { days?: number; limit?: number }
     proxyOrders = pDocs;
     directOrders = dDocs;
     rebalances = rDocs;
-    for (const b of pBals) {
-      partnerLiabilityUsd.availableUsd += Number(b?.availableBalanceUsd || 0);
-      partnerLiabilityUsd.pendingPayoutUsd += Number(b?.pendingPayoutUsd || 0);
-      partnerLiabilityUsd.totalWithdrawnUsd += Number(b?.totalWithdrawnUsd || 0);
+    for (const rawBal of pBals) {
+      const hydrated = await hydratePartnerTokenBalancesIfMissing(
+        db,
+        rawBal as unknown as PartnerBalanceRecord
+      );
+      const liveBal = evaluatePartnerBalanceWithPrices(hydrated, prices);
+      partnerLiabilityUsd.availableUsd += Number(liveBal.availableBalanceUsd || 0);
+      partnerLiabilityUsd.pendingPayoutUsd += Number(liveBal.pendingPayoutUsd || 0);
+      partnerLiabilityUsd.totalWithdrawnUsd += Number(liveBal.totalWithdrawnUsd || 0);
     }
   } else {
     proxyOrders = (await getRecentProxyOrders(limit)).filter((o) => o.createdAt >= cutoffMs);

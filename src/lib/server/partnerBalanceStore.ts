@@ -1,7 +1,7 @@
 import crypto from "crypto";
 import { getMongoDb, isMongoConfigured } from "./mongodb";
 import { type ProxySwapOrder, updateProxySwapOrder } from "./proxySwapStore";
-import { calculateTokenUsdValue } from "./priceService";
+import { calculateTokenUsdValue, getLiveTokenPriceUsd } from "./priceService";
 import { getApiKeyById, listApiKeysForUser, findUserIdByWalletAddress } from "./apiKeysStore";
 import { buildOneClickHeaders } from "./rpcConfig";
 import { SWAP_ALLOWED_TOKENS } from "@/lib/constants";
@@ -34,6 +34,7 @@ export interface PartnerBalanceRecord {
   totalEarnedUsd: number;
   totalWithdrawnUsd: number;
   settledSwapsCount: number;
+  tokenBalances?: Record<string, number>;
   updatedAt: number;
 }
 
@@ -63,6 +64,7 @@ export interface PartnerPayoutRequest {
   status: "PENDING" | "PROCESSING" | "COMPLETED" | "REJECTED";
   txHash?: string;
   adminNote?: string;
+  deductedTokens?: Record<string, number>;
   createdAt: number;
   processedAt?: number;
   processedBy?: string;
@@ -126,6 +128,165 @@ function getDecimalsForAsset(symbol?: string): number {
 const memoryBalances = new Map<string, PartnerBalanceRecord>();
 const memoryCredits = new Map<string, PartnerFeeCreditRecord>();
 const memoryPayouts = new Map<string, PartnerPayoutRequest>();
+
+function round4(n: number): number {
+  return Math.max(0, Math.round((Number(n) || 0) * 10000) / 10000);
+}
+
+function sanitizeSymbolKey(sym?: string): string {
+  const clean = (sym || "").trim().toUpperCase().replace(/[^A-Z0-9_]/g, "");
+  return clean || "USDC";
+}
+
+/**
+ * Pure live-price evaluator for a PartnerBalanceRecord.
+ * Values unwithdrawn `tokenBalances` at `livePrices` so partner USD liability moves with the coins actually held.
+ */
+export function evaluatePartnerBalanceWithPrices(
+  record: PartnerBalanceRecord,
+  livePrices: Record<string, number>,
+  fallbackRates?: Record<string, number>
+): PartnerBalanceRecord {
+  const pendingUsd = round4(record.pendingPayoutUsd || 0);
+  const withdrawnUsd = round4(record.totalWithdrawnUsd || 0);
+
+  if (!record.tokenBalances || Object.keys(record.tokenBalances).length === 0) {
+    const avail = round4(record.availableBalanceUsd || 0);
+    return {
+      ...record,
+      availableBalanceUsd: avail,
+      pendingPayoutUsd: pendingUsd,
+      totalEarnedUsd: round4(Math.max(record.totalEarnedUsd || 0, avail + pendingUsd + withdrawnUsd)),
+      totalWithdrawnUsd: withdrawnUsd,
+      settledSwapsCount: record.settledSwapsCount || 0,
+      updatedAt: record.updatedAt || Date.now(),
+    };
+  }
+
+  let liveAvailUsd = 0;
+  const cleanTokenBalances: Record<string, number> = {};
+  for (const [rawSym, rawAmt] of Object.entries(record.tokenBalances)) {
+    const sym = sanitizeSymbolKey(rawSym);
+    const amt = Number(rawAmt) || 0;
+    if (amt <= 1e-12) {
+      cleanTokenBalances[sym] = 0;
+      continue;
+    }
+    cleanTokenBalances[sym] = amt;
+    const isStable = sym === "USDC" || sym === "USDT" || sym === "DAI";
+    const liveP = isStable ? 1 : Number(livePrices[sym] || 0);
+    const fallbackP = Number(fallbackRates?.[sym] || 0);
+    const price = liveP > 0 ? liveP : fallbackP;
+    liveAvailUsd += amt * price;
+  }
+
+  const availRounded = round4(liveAvailUsd);
+  const totalEarnedRounded = round4(availRounded + pendingUsd + withdrawnUsd);
+
+  return {
+    ...record,
+    tokenBalances: cleanTokenBalances,
+    availableBalanceUsd: availRounded,
+    pendingPayoutUsd: pendingUsd,
+    totalEarnedUsd: totalEarnedRounded,
+    totalWithdrawnUsd: withdrawnUsd,
+    settledSwapsCount: record.settledSwapsCount || 0,
+    updatedAt: record.updatedAt || Date.now(),
+  };
+}
+
+/**
+ * One-time lazy migration for pre-existing partner_balances docs that predated `tokenBalances`:
+ * reconstructs remaining coin balances from `partner_fee_credits` scaled by unwithdrawn share.
+ */
+export async function hydratePartnerTokenBalancesIfMissing(
+  db: any,
+  record: PartnerBalanceRecord
+): Promise<PartnerBalanceRecord> {
+  if (record.tokenBalances && typeof record.tokenBalances === "object") {
+    return record;
+  }
+  const credits = (await db
+    .collection("partner_fee_credits")
+    .find({ partnerUserId: record.userId })
+    .toArray()
+    .catch(() => [])) as PartnerFeeCreditRecord[];
+
+  const creditSums: Record<string, number> = {};
+  for (const c of credits) {
+    const sym = sanitizeSymbolKey(c.fromAsset);
+    const amt = Number.parseFloat(c.humanTokenAmount || "0");
+    if (Number.isFinite(amt) && amt > 0) {
+      creditSums[sym] = (creditSums[sym] || 0) + amt;
+    }
+  }
+
+  const availOld = Math.max(0, Number(record.availableBalanceUsd || 0));
+  const earnedOld = Math.max(0, Number(record.totalEarnedUsd || 0));
+  const lockedOrPaid = Math.max(0, Number(record.pendingPayoutUsd || 0) + Number(record.totalWithdrawnUsd || 0));
+
+  const tokenBalances: Record<string, number> = {};
+  if (Object.keys(creditSums).length > 0) {
+    const remainRatio =
+      lockedOrPaid <= 1e-6
+        ? 1
+        : earnedOld > 0
+        ? Math.min(1, Math.max(0, availOld / earnedOld))
+        : 0;
+    for (const [sym, totalTok] of Object.entries(creditSums)) {
+      tokenBalances[sym] = totalTok * remainRatio;
+    }
+  } else if (availOld > 0) {
+    tokenBalances.USDC = availOld;
+  }
+
+  await db
+    .collection("partner_balances")
+    .updateOne(
+      { userId: record.userId, tokenBalances: { $exists: false } },
+      { $set: { tokenBalances } }
+    )
+    .catch(() => {});
+
+  return { ...record, tokenBalances };
+}
+
+async function fetchLiveAndFallbackPricesForPartner(
+  db: any,
+  userId: string,
+  symbols: string[]
+): Promise<{ livePrices: Record<string, number>; fallbackRates: Record<string, number> }> {
+  const unique = Array.from(new Set(symbols.map(sanitizeSymbolKey).filter(Boolean)));
+  const livePrices: Record<string, number> = { USDC: 1, USDT: 1, DAI: 1 };
+  const fallbackRates: Record<string, number> = { USDC: 1, USDT: 1, DAI: 1 };
+
+  await Promise.all(
+    unique.map(async (sym) => {
+      if (sym === "USDC" || sym === "USDT" || sym === "DAI") return;
+      const p = await getLiveTokenPriceUsd(sym).catch(() => 0);
+      if (p > 0) livePrices[sym] = p;
+    })
+  );
+
+  const missing = unique.filter((s) => !(livePrices[s] > 0));
+  if (missing.length > 0 && db) {
+    const recentCredits = (await db
+      .collection("partner_fee_credits")
+      .find({ partnerUserId: userId, fromAsset: { $in: missing } })
+      .sort({ settledAt: -1 })
+      .limit(20)
+      .toArray()
+      .catch(() => [])) as PartnerFeeCreditRecord[];
+    for (const c of recentCredits) {
+      const sym = sanitizeSymbolKey(c.fromAsset);
+      if (!fallbackRates[sym] && Number(c.usdRate) > 0) {
+        fallbackRates[sym] = Number(c.usdRate);
+      }
+    }
+  }
+
+  return { livePrices, fallbackRates };
+}
 
 /**
  * Scans all proxy swap orders belonging to `userId` (or any of `userId`'s API keys)
@@ -225,24 +386,44 @@ export async function getPartnerBalance(userId: string): Promise<PartnerBalanceR
   try {
     const db = await getMongoDb();
     if (db) {
-      const record = await db.collection<PartnerBalanceRecord>("partner_balances").findOne({ userId } as any);
+      let record = await db.collection<PartnerBalanceRecord>("partner_balances").findOne({ userId } as any);
       if (record) {
-        return {
-          userId: record.userId,
-          availableBalanceUsd: Math.max(0, Math.round((record.availableBalanceUsd || 0) * 10000) / 10000),
-          pendingPayoutUsd: Math.max(0, Math.round((record.pendingPayoutUsd || 0) * 10000) / 10000),
-          totalEarnedUsd: Math.max(0, Math.round((record.totalEarnedUsd || 0) * 10000) / 10000),
-          totalWithdrawnUsd: Math.max(0, Math.round((record.totalWithdrawnUsd || 0) * 10000) / 10000),
-          settledSwapsCount: record.settledSwapsCount || 0,
-          updatedAt: record.updatedAt || Date.now(),
-        };
+        record = await hydratePartnerTokenBalancesIfMissing(db, record);
+        const syms = Object.keys(record.tokenBalances || {});
+        const { livePrices, fallbackRates } = await fetchLiveAndFallbackPricesForPartner(db, userId, syms);
+        const evaluated = evaluatePartnerBalanceWithPrices(record, livePrices, fallbackRates);
+
+        if (
+          Math.abs((record.availableBalanceUsd || 0) - evaluated.availableBalanceUsd) >= 0.0001 ||
+          Math.abs((record.totalEarnedUsd || 0) - evaluated.totalEarnedUsd) >= 0.0001
+        ) {
+          await db
+            .collection("partner_balances")
+            .updateOne(
+              { userId },
+              {
+                $set: {
+                  availableBalanceUsd: evaluated.availableBalanceUsd,
+                  totalEarnedUsd: evaluated.totalEarnedUsd,
+                },
+              }
+            )
+            .catch(() => {});
+        }
+        const { tokenBalances: _tb, ...publicBalance } = evaluated;
+        return publicBalance;
       }
     }
   } catch (err) {
     console.warn("[PartnerBalanceStore] MongoDB getPartnerBalance warning:", err);
   }
 
-  return memoryBalances.get(userId) || defaultRecord;
+  const mem = memoryBalances.get(userId);
+  if (!mem) return defaultRecord;
+  const syms = Object.keys(mem.tokenBalances || {});
+  const { livePrices, fallbackRates } = await fetchLiveAndFallbackPricesForPartner(null, userId, syms);
+  const { tokenBalances: _tb, ...publicMem } = evaluatePartnerBalanceWithPrices(mem, livePrices, fallbackRates);
+  return publicMem;
 }
 
 /**
@@ -394,8 +575,18 @@ export async function creditPartnerFeeOnSettlement(order: ProxySwapOrder): Promi
     partnerFeeUsd: usdValue,
   }).catch(() => {});
 
+  const safeSymbolKey = sanitizeSymbolKey(canonicalSymbol);
+  const humanTokenNum = Math.max(0, Number.parseFloat(humanAmount) || 0);
+
   if (db) {
     try {
+      const existingRec = await db
+        .collection<PartnerBalanceRecord>("partner_balances")
+        .findOne({ userId: targetUserId } as any);
+      if (existingRec && !existingRec.tokenBalances) {
+        await hydratePartnerTokenBalancesIfMissing(db, existingRec);
+      }
+
       await db.collection<PartnerFeeCreditRecord>("partner_fee_credits").updateOne(
         { id: creditId } as any,
         { $set: creditRecord },
@@ -409,6 +600,7 @@ export async function creditPartnerFeeOnSettlement(order: ProxySwapOrder): Promi
             availableBalanceUsd: usdValue,
             totalEarnedUsd: usdValue,
             settledSwapsCount: 1,
+            [`tokenBalances.${safeSymbolKey}`]: humanTokenNum,
           },
           $set: { updatedAt: Date.now() },
         },
@@ -429,11 +621,14 @@ export async function creditPartnerFeeOnSettlement(order: ProxySwapOrder): Promi
     totalEarnedUsd: 0,
     totalWithdrawnUsd: 0,
     settledSwapsCount: 0,
+    tokenBalances: {},
     updatedAt: Date.now(),
   };
   existing.availableBalanceUsd += usdValue;
   existing.totalEarnedUsd += usdValue;
   existing.settledSwapsCount += 1;
+  existing.tokenBalances = existing.tokenBalances || {};
+  existing.tokenBalances[safeSymbolKey] = (existing.tokenBalances[safeSymbolKey] || 0) + humanTokenNum;
   existing.updatedAt = Date.now();
   memoryBalances.set(targetUserId, existing);
 
@@ -474,6 +669,7 @@ export async function requestPartnerPayout(params: {
     throw new Error("Database temporarily unavailable. Please retry shortly.");
   }
   const roundedAmount = Math.round(amountUsd * 10000) / 10000;
+  let deductedTokens: Record<string, number> = {};
 
   if (db) {
     const activePendingCount = await db
@@ -483,33 +679,86 @@ export async function requestPartnerPayout(params: {
       throw new Error("Maximum of 3 pending payout requests allowed at a time.");
     }
 
-    // Atomic deduction guard (with 0.0001 epsilon for IEEE-754 float precision)
-    const updateRes = await db.collection("partner_balances").updateOne(
-      { userId, availableBalanceUsd: { $gte: roundedAmount - 0.0001 } },
-      {
-        $inc: {
-          availableBalanceUsd: -roundedAmount,
-          pendingPayoutUsd: roundedAmount,
-        },
-        $set: { updatedAt: Date.now() },
-      }
-    );
+    let balRec = await db.collection<PartnerBalanceRecord>("partner_balances").findOne({ userId } as any);
+    if (!balRec) {
+      throw new Error("Insufficient available balance for this payout request.");
+    }
+    balRec = await hydratePartnerTokenBalancesIfMissing(db, balRec);
+    const syms = Object.keys(balRec.tokenBalances || {});
+    const { livePrices, fallbackRates } = await fetchLiveAndFallbackPricesForPartner(db, userId, syms);
+    const evaluated = evaluatePartnerBalanceWithPrices(balRec, livePrices, fallbackRates);
+
+    if (evaluated.availableBalanceUsd + 0.0001 < roundedAmount) {
+      throw new Error("Insufficient available balance for this payout request.");
+    }
+
+    const deductFraction =
+      evaluated.availableBalanceUsd > 0
+        ? Math.min(1, roundedAmount / evaluated.availableBalanceUsd)
+        : 1;
+
+    const filterGuard: Record<string, any> = { userId };
+    const incFields: Record<string, number> = {
+      pendingPayoutUsd: roundedAmount,
+    };
+
+    for (const [sym, tokAmt] of Object.entries(evaluated.tokenBalances || {})) {
+      if (tokAmt <= 1e-12) continue;
+      const toDeduct = deductFraction >= 0.999999 ? tokAmt : tokAmt * deductFraction;
+      if (toDeduct <= 0) continue;
+      deductedTokens[sym] = toDeduct;
+      filterGuard[`tokenBalances.${sym}`] = { $gte: toDeduct - 1e-9 };
+      incFields[`tokenBalances.${sym}`] = -toDeduct;
+    }
+
+    const remainingAvailUsd = round4(Math.max(0, evaluated.availableBalanceUsd - roundedAmount));
+    const updateRes = await db.collection("partner_balances").updateOne(filterGuard, {
+      $inc: incFields,
+      $set: {
+        availableBalanceUsd: remainingAvailUsd,
+        totalEarnedUsd: round4(
+          remainingAvailUsd + (evaluated.pendingPayoutUsd + roundedAmount) + evaluated.totalWithdrawnUsd
+        ),
+        updatedAt: Date.now(),
+      },
+    });
 
     if (updateRes.matchedCount === 0) {
       throw new Error("Insufficient available balance for this payout request.");
     }
 
-    // Clamp tiny negative float residue to 0
-    await db.collection("partner_balances").updateOne(
-      { userId, availableBalanceUsd: { $lt: 0 } },
-      { $set: { availableBalanceUsd: 0 } }
-    ).catch(() => {});
+    for (const sym of Object.keys(deductedTokens)) {
+      await db
+        .collection("partner_balances")
+        .updateOne(
+          { userId, [`tokenBalances.${sym}`]: { $lt: 0 } },
+          { $set: { [`tokenBalances.${sym}`]: 0 } }
+        )
+        .catch(() => {});
+    }
   } else {
     const memBal = memoryBalances.get(userId);
-    if (!memBal || memBal.availableBalanceUsd + 0.0001 < roundedAmount) {
+    if (!memBal) {
       throw new Error("Insufficient available balance.");
     }
-    memBal.availableBalanceUsd = Math.max(0, memBal.availableBalanceUsd - roundedAmount);
+    const syms = Object.keys(memBal.tokenBalances || {});
+    const { livePrices, fallbackRates } = await fetchLiveAndFallbackPricesForPartner(null, userId, syms);
+    const evaluated = evaluatePartnerBalanceWithPrices(memBal, livePrices, fallbackRates);
+    if (evaluated.availableBalanceUsd + 0.0001 < roundedAmount) {
+      throw new Error("Insufficient available balance.");
+    }
+    const deductFraction =
+      evaluated.availableBalanceUsd > 0
+        ? Math.min(1, roundedAmount / evaluated.availableBalanceUsd)
+        : 1;
+    memBal.tokenBalances = memBal.tokenBalances || {};
+    for (const [sym, tokAmt] of Object.entries(evaluated.tokenBalances || {})) {
+      if (tokAmt <= 1e-12) continue;
+      const toDeduct = deductFraction >= 0.999999 ? tokAmt : tokAmt * deductFraction;
+      deductedTokens[sym] = toDeduct;
+      memBal.tokenBalances[sym] = Math.max(0, (memBal.tokenBalances[sym] || 0) - toDeduct);
+    }
+    memBal.availableBalanceUsd = round4(Math.max(0, evaluated.availableBalanceUsd - roundedAmount));
     memBal.pendingPayoutUsd += roundedAmount;
     memBal.updatedAt = Date.now();
   }
@@ -525,6 +774,7 @@ export async function requestPartnerPayout(params: {
     targetChain: opt.chain,
     destinationAddress: cleanDest,
     status: "PENDING",
+    ...(Object.keys(deductedTokens).length > 0 ? { deductedTokens } : {}),
     createdAt: Date.now(),
   };
 
@@ -532,16 +782,20 @@ export async function requestPartnerPayout(params: {
     try {
       await db.collection<PartnerPayoutRequest>("partner_payout_requests").insertOne(ticket as any);
     } catch (insertErr) {
-      // Compensating rollback if ticket insertion fails after deducting availableBalanceUsd
+      // Compensating rollback of exact deducted tokens if ticket insertion fails
+      const rollbackInc: Record<string, number> = {
+        availableBalanceUsd: roundedAmount,
+        pendingPayoutUsd: -roundedAmount,
+      };
+      for (const [sym, tokAmt] of Object.entries(deductedTokens)) {
+        rollbackInc[`tokenBalances.${sym}`] = tokAmt;
+      }
       await db
         .collection("partner_balances")
         .updateOne(
           { userId },
           {
-            $inc: {
-              availableBalanceUsd: roundedAmount,
-              pendingPayoutUsd: -roundedAmount,
-            },
+            $inc: rollbackInc,
             $set: { updatedAt: Date.now() },
           }
         )
@@ -580,10 +834,12 @@ export async function listPartnerPayoutRequests(userId: string): Promise<Partner
  * Returns fee credits for a partner.
  */
 export async function listPartnerFeeCredits(userId: string, limit = 50): Promise<PartnerFeeCreditRecord[]> {
+  let list: PartnerFeeCreditRecord[] = [];
+  let db: any = null;
   try {
-    const db = await getMongoDb();
+    db = await getMongoDb();
     if (db) {
-      return (await db
+      list = (await db
         .collection<PartnerFeeCreditRecord>("partner_fee_credits")
         .find({ partnerUserId: userId } as any)
         .sort({ settledAt: -1 })
@@ -594,10 +850,31 @@ export async function listPartnerFeeCredits(userId: string, limit = 50): Promise
     console.warn("[PartnerBalanceStore] listPartnerFeeCredits warning:", err);
   }
 
-  return Array.from(memoryCredits.values())
-    .filter((c) => c.partnerUserId === userId)
-    .sort((a, b) => b.settledAt - a.settledAt)
-    .slice(0, limit);
+  if (list.length === 0 && !db) {
+    list = Array.from(memoryCredits.values())
+      .filter((c) => c.partnerUserId === userId)
+      .sort((a, b) => b.settledAt - a.settledAt)
+      .slice(0, limit);
+  }
+
+  if (list.length === 0) return list;
+
+  const syms = Array.from(new Set(list.map((c) => sanitizeSymbolKey(c.fromAsset))));
+  const { livePrices } = await fetchLiveAndFallbackPricesForPartner(null, userId, syms);
+
+  return list.map((c) => {
+    const sym = sanitizeSymbolKey(c.fromAsset);
+    const liveP = livePrices[sym];
+    const tokNum = Number.parseFloat(c.humanTokenAmount || "0");
+    if (liveP > 0 && Number.isFinite(tokNum) && tokNum > 0) {
+      return {
+        ...c,
+        usdRate: liveP,
+        feeUsd: round4(tokNum * liveP),
+      };
+    }
+    return c;
+  });
 }
 
 // ── Admin Payout Operations ──
@@ -724,14 +1001,22 @@ export async function rejectAdminPayout(
       throw new Error("Payout was already processed by another request.");
     }
 
-    // Refund pending amount back to available balance!
+    // Refund exact deducted tokens (or USD equivalent on legacy tickets) back to available balance!
+    const refundInc: Record<string, number> = {
+      pendingPayoutUsd: -ticket.amountUsd,
+      availableBalanceUsd: ticket.amountUsd,
+    };
+    if (ticket.deductedTokens && Object.keys(ticket.deductedTokens).length > 0) {
+      for (const [sym, tokAmt] of Object.entries(ticket.deductedTokens)) {
+        refundInc[`tokenBalances.${sanitizeSymbolKey(sym)}`] = Number(tokAmt) || 0;
+      }
+    } else {
+      refundInc["tokenBalances.USDC"] = ticket.amountUsd;
+    }
     await db.collection("partner_balances").updateOne(
       { userId: ticket.partnerUserId },
       {
-        $inc: {
-          pendingPayoutUsd: -ticket.amountUsd,
-          availableBalanceUsd: ticket.amountUsd,
-        },
+        $inc: refundInc,
         $set: { updatedAt: now },
       }
     );
@@ -741,6 +1026,15 @@ export async function rejectAdminPayout(
     if (bal) {
       bal.pendingPayoutUsd -= ticket.amountUsd;
       bal.availableBalanceUsd += ticket.amountUsd;
+      bal.tokenBalances = bal.tokenBalances || {};
+      if (ticket.deductedTokens && Object.keys(ticket.deductedTokens).length > 0) {
+        for (const [sym, tokAmt] of Object.entries(ticket.deductedTokens)) {
+          const s = sanitizeSymbolKey(sym);
+          bal.tokenBalances[s] = (bal.tokenBalances[s] || 0) + (Number(tokAmt) || 0);
+        }
+      } else {
+        bal.tokenBalances.USDC = (bal.tokenBalances.USDC || 0) + ticket.amountUsd;
+      }
       bal.updatedAt = now;
     }
   }
