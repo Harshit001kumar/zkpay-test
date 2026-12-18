@@ -1,6 +1,6 @@
 import crypto from "crypto";
 import { Buffer } from "buffer";
-import { getNowNodesApiKey } from "./rpcConfig";
+import { getNowNodesApiKey, getAlchemyApiKey } from "./rpcConfig";
 import { getMongoDb } from "./mongodb";
 
 export interface LtcUtxo {
@@ -110,6 +110,38 @@ export function invalidateLtcAddressCache(address: string): void {
 
 let cachedLtcTip: { height: number; fetchedAt: number } | null = null;
 
+async function callAlchemyLtcRpc<T = unknown>(
+  method: string,
+  params: unknown[],
+  timeoutMs = 5000
+): Promise<T | null> {
+  const alchemyKey = getAlchemyApiKey();
+  if (!alchemyKey || isProviderCooledDown("alchemy")) return null;
+  try {
+    const res = await fetch(`https://litecoin-mainnet.g.alchemy.com/v2/${alchemyKey}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: "zkpay-ltc", method, params }),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (res.status === 429) {
+      markProviderRateLimited("alchemy", 60_000);
+      return null;
+    }
+    // 401/403 usually means LTC isn't enabled on this Alchemy key; cool down 5m so fallbacks stay fast
+    if (res.status === 401 || res.status === 403) {
+      markProviderRateLimited("alchemy", 300_000);
+      return null;
+    }
+    if (!res.ok) return null;
+    const data = await res.json();
+    if (data?.error) return null;
+    return (data?.result ?? null) as T | null;
+  } catch {
+    return null;
+  }
+}
+
 async function getLtcTipHeight(): Promise<number | null> {
   if (cachedLtcTip && Date.now() - cachedLtcTip.fetchedAt < 30_000) {
     return cachedLtcTip.height;
@@ -130,6 +162,12 @@ async function getLtcTipHeight(): Promise<number | null> {
         }
       }
     } catch {}
+  }
+
+  const alchemyTip = Number(await callAlchemyLtcRpc<number>("getblockcount", [], 3500));
+  if (Number.isFinite(alchemyTip) && alchemyTip > 0) {
+    cachedLtcTip = { height: alchemyTip, fetchedAt: Date.now() };
+    return alchemyTip;
   }
 
   if (!isProviderCooledDown("esplora")) {
@@ -210,6 +248,12 @@ export async function fetchLtcRawTxBuffer(txid: string): Promise<Buffer> {
         }
       }
     } catch {}
+  }
+
+  // 1c. Alchemy Litecoin JSON-RPC (when ALCHEMY_API_KEY configured & Litecoin Mainnet enabled)
+  const alchemyHex = await callAlchemyLtcRpc<string>("getrawtransaction", [cleanId, false], 5000);
+  if (typeof alchemyHex === "string" && /^[0-9a-fA-F]{40,}$/.test(alchemyHex.trim())) {
+    return cacheRawTxBuffer(cleanId, Buffer.from(alchemyHex.trim(), "hex"));
   }
 
   // 2. Public Trezor Blockbook cluster (ltc1.trezor.io / ltc2.trezor.io — no API key required)
@@ -333,6 +377,13 @@ export async function isLtcTxConfirmed(txid: string): Promise<boolean> {
       }
     } catch {}
   }
+
+  const alchemyTx = await callAlchemyLtcRpc<{ confirmations?: number }>(
+    "getrawtransaction",
+    [cleanId, true],
+    4500
+  );
+  if (Number(alchemyTx?.confirmations || 0) >= 1) return true;
 
   for (const bb of PUBLIC_TREZOR_BLOCKBOOKS) {
     if (isProviderCooledDown(bb.key)) continue;
@@ -788,6 +839,12 @@ export async function broadcastLtcTransaction(rawTxHex: string): Promise<string>
     } catch (e) {
       console.warn("[LTC] NOWNodes Blockbook broadcast warning, falling back:", e);
     }
+  }
+
+  // 1c. Alchemy Litecoin JSON-RPC (sendrawtransaction)
+  const alchemyTxid = await callAlchemyLtcRpc<string>("sendrawtransaction", [rawTxHex], 6500);
+  if (typeof alchemyTxid === "string" && /^[0-9a-fA-F]{64}$/.test(alchemyTxid.trim())) {
+    return alchemyTxid.trim();
   }
 
   // 2. Public Trezor Blockbook cluster broadcast (ltc1.trezor.io & ltc2.trezor.io)
