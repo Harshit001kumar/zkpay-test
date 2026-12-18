@@ -199,10 +199,10 @@ export function evaluatePartnerBalanceWithPrices(
  * One-time lazy migration for pre-existing partner_balances docs that predated `tokenBalances`:
  * reconstructs remaining coin balances from `partner_fee_credits` scaled by unwithdrawn share.
  */
-export async function hydratePartnerTokenBalancesIfMissing(
+export async function hydratePartnerTokenBalancesIfMissing<T extends PartnerBalanceRecord>(
   db: any,
-  record: PartnerBalanceRecord
-): Promise<PartnerBalanceRecord> {
+  record: T
+): Promise<T> {
   if (record.tokenBalances && typeof record.tokenBalances === "object") {
     return record;
   }
@@ -386,11 +386,20 @@ export async function getPartnerBalance(userId: string): Promise<PartnerBalanceR
   try {
     const db = await getMongoDb();
     if (db) {
-      let record = await db.collection<PartnerBalanceRecord>("partner_balances").findOne({ userId } as any);
-      if (record) {
-        record = await hydratePartnerTokenBalancesIfMissing(db, record);
+      const rawRecord = await db
+        .collection<PartnerBalanceRecord>("partner_balances")
+        .findOne({ userId } as any);
+      if (rawRecord) {
+        const record: PartnerBalanceRecord = await hydratePartnerTokenBalancesIfMissing(
+          db,
+          rawRecord
+        );
         const syms = Object.keys(record.tokenBalances || {});
-        const { livePrices, fallbackRates } = await fetchLiveAndFallbackPricesForPartner(db, userId, syms);
+        const { livePrices, fallbackRates } = await fetchLiveAndFallbackPricesForPartner(
+          db,
+          userId,
+          syms
+        );
         const evaluated = evaluatePartnerBalanceWithPrices(record, livePrices, fallbackRates);
 
         if (
@@ -410,8 +419,15 @@ export async function getPartnerBalance(userId: string): Promise<PartnerBalanceR
             )
             .catch(() => {});
         }
-        const { tokenBalances: _tb, ...publicBalance } = evaluated;
-        return publicBalance;
+        return {
+          userId: evaluated.userId,
+          availableBalanceUsd: evaluated.availableBalanceUsd,
+          pendingPayoutUsd: evaluated.pendingPayoutUsd,
+          totalEarnedUsd: evaluated.totalEarnedUsd,
+          totalWithdrawnUsd: evaluated.totalWithdrawnUsd,
+          settledSwapsCount: evaluated.settledSwapsCount,
+          updatedAt: evaluated.updatedAt,
+        };
       }
     }
   } catch (err) {
@@ -422,8 +438,16 @@ export async function getPartnerBalance(userId: string): Promise<PartnerBalanceR
   if (!mem) return defaultRecord;
   const syms = Object.keys(mem.tokenBalances || {});
   const { livePrices, fallbackRates } = await fetchLiveAndFallbackPricesForPartner(null, userId, syms);
-  const { tokenBalances: _tb, ...publicMem } = evaluatePartnerBalanceWithPrices(mem, livePrices, fallbackRates);
-  return publicMem;
+  const evaluatedMem = evaluatePartnerBalanceWithPrices(mem, livePrices, fallbackRates);
+  return {
+    userId: evaluatedMem.userId,
+    availableBalanceUsd: evaluatedMem.availableBalanceUsd,
+    pendingPayoutUsd: evaluatedMem.pendingPayoutUsd,
+    totalEarnedUsd: evaluatedMem.totalEarnedUsd,
+    totalWithdrawnUsd: evaluatedMem.totalWithdrawnUsd,
+    settledSwapsCount: evaluatedMem.settledSwapsCount,
+    updatedAt: evaluatedMem.updatedAt,
+  };
 }
 
 /**
@@ -679,11 +703,13 @@ export async function requestPartnerPayout(params: {
       throw new Error("Maximum of 3 pending payout requests allowed at a time.");
     }
 
-    let balRec = await db.collection<PartnerBalanceRecord>("partner_balances").findOne({ userId } as any);
-    if (!balRec) {
+    const rawBalRec = await db
+      .collection<PartnerBalanceRecord>("partner_balances")
+      .findOne({ userId } as any);
+    if (!rawBalRec) {
       throw new Error("Insufficient available balance for this payout request.");
     }
-    balRec = await hydratePartnerTokenBalancesIfMissing(db, balRec);
+    const balRec: PartnerBalanceRecord = await hydratePartnerTokenBalancesIfMissing(db, rawBalRec);
     const syms = Object.keys(balRec.tokenBalances || {});
     const { livePrices, fallbackRates } = await fetchLiveAndFallbackPricesForPartner(db, userId, syms);
     const evaluated = evaluatePartnerBalanceWithPrices(balRec, livePrices, fallbackRates);
