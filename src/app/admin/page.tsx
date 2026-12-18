@@ -3043,6 +3043,8 @@ export default function AdminPage() {
                               ? "bg-warning/20 text-warning"
                               : isPaused
                               ? "bg-warning/20 text-warning"
+                              : w?.error && !w?.staleRpcFallback
+                              ? "bg-warning/20 text-warning"
                               : w?.gasHealthy
                               ? "bg-success/20 text-success"
                               : "bg-error/20 text-error"
@@ -3052,6 +3054,8 @@ export default function AdminPage() {
                             ? "UNCONFIGURED"
                             : isPaused
                             ? "PAUSED"
+                            : w?.error && !w?.staleRpcFallback
+                            ? "RPC LIMIT"
                             : w?.gasHealthy
                             ? "READY"
                             : "LOW GAS"}
@@ -3089,6 +3093,13 @@ export default function AdminPage() {
                             {w?.gasBalanceFormatted || "0.0000"} {w?.gasSymbol}
                           </span>
                         </div>
+                        {w?.error && (
+                          <div className="text-[10px] text-warning pt-1 border-t border-white/5 truncate" title={w.error}>
+                            {w.staleRpcFallback
+                              ? "Indexer rate-limited · showing cached balance"
+                              : "Indexer rate-limited · retrying on next refresh"}
+                          </div>
+                        )}
                       </div>
 
                       {/* Top-Up Deposit Address */}

@@ -235,7 +235,7 @@ export interface AssetLiquidityStatus {
   error?: string;
 }
 
-const LAST_KNOWN_BALANCE_TTL_MS = 10 * 60_000;
+const LAST_KNOWN_BALANCE_TTL_MS = 60 * 60_000;
 const lastKnownGoodStatus = new Map<
   PoolAssetDefinition["assetKey"],
   { status: AssetLiquidityStatus; savedAt: number }
@@ -246,27 +246,84 @@ function rememberGoodStatus(status: AssetLiquidityStatus): AssetLiquidityStatus 
   return status;
 }
 
-function recoverFromLastKnownGood(
-  assetKey: PoolAssetDefinition["assetKey"],
+async function recoverFromLastKnownGood(
+  def: PoolAssetDefinition,
   address: string,
   paused: boolean,
   priceUsd: number,
+  reservedAtomic: bigint,
+  minReserveAtomic: bigint,
+  minReserveHuman: string,
   errorMsg: string
-): AssetLiquidityStatus | null {
-  const prev = lastKnownGoodStatus.get(assetKey);
-  if (!prev || Date.now() - prev.savedAt > LAST_KNOWN_BALANCE_TTL_MS) return null;
-  if ((prev.status.address || "").toLowerCase() !== address.toLowerCase()) return null;
-  const onChainNum = Number(prev.status.onChainBalanceFormatted || 0);
-  const availNum = Number(prev.status.availableFormatted || 0);
-  return {
-    ...prev.status,
-    paused,
-    priceUsd,
-    totalUsd: Math.round(onChainNum * priceUsd * 100) / 100,
-    availableUsd: Math.round(availNum * priceUsd * 100) / 100,
-    staleRpcFallback: true,
-    error: errorMsg,
-  };
+): Promise<AssetLiquidityStatus | null> {
+  const prev = lastKnownGoodStatus.get(def.assetKey);
+  if (prev && Date.now() - prev.savedAt <= LAST_KNOWN_BALANCE_TTL_MS) {
+    if ((prev.status.address || "").toLowerCase() === address.toLowerCase()) {
+      const onChainNum = Number(prev.status.onChainBalanceFormatted || 0);
+      const availNum = Number(prev.status.availableFormatted || 0);
+      return {
+        ...prev.status,
+        paused,
+        priceUsd,
+        totalUsd: Math.round(onChainNum * priceUsd * 100) / 100,
+        availableUsd: Math.round(availNum * priceUsd * 100) / 100,
+        staleRpcFallback: true,
+        error: errorMsg,
+      };
+    }
+  }
+
+  // Cold-start fallback: recover last verified token count from recent liquidity_snapshots (<24h)
+  try {
+    const db = await getMongoDb();
+    if (db) {
+      const snap = await db
+        .collection("liquidity_snapshots")
+        .findOne(
+          { createdAt: { $gte: Date.now() - 24 * 3600_000 } } as any,
+          { sort: { createdAt: -1 } as any }
+        );
+      const savedTok = Number((snap as any)?.balances?.[def.assetKey]?.tokens ?? -1);
+      if (Number.isFinite(savedTok) && savedTok > 0) {
+        const fmtDecimals = def.symbol === "USDT" ? 2 : 4;
+        const atomicEst = parseHumanToAtomic(savedTok.toFixed(def.decimals), def.decimals);
+        const deductions = reservedAtomic + minReserveAtomic;
+        const availAtomic = atomicEst > deductions ? atomicEst - deductions : 0n;
+        const availNum = Number(formatUnits(availAtomic, def.decimals));
+        const gasSymbol = def.assetKey === "polygon:USDT" ? "POL" : def.symbol;
+        return {
+          assetKey: def.assetKey,
+          chain: def.chain,
+          symbol: def.symbol,
+          name: def.name,
+          decimals: def.decimals,
+          configured: true,
+          paused,
+          address,
+          explorerAddressUrl: `${def.explorerAddressPrefix}${address}`,
+          onChainBalanceAtomic: atomicEst.toString(),
+          onChainBalanceFormatted: savedTok.toFixed(fmtDecimals),
+          confirmedBalanceAtomic: atomicEst.toString(),
+          unconfirmedBalanceAtomic: "0",
+          reservedAtomic: reservedAtomic.toString(),
+          reservedFormatted: Number(formatUnits(reservedAtomic, def.decimals)).toFixed(fmtDecimals),
+          minReserveAtomic: minReserveAtomic.toString(),
+          minReserveFormatted: minReserveHuman,
+          availableAtomic: availAtomic.toString(),
+          availableFormatted: availNum.toFixed(fmtDecimals),
+          priceUsd,
+          totalUsd: Math.round(savedTok * priceUsd * 100) / 100,
+          availableUsd: Math.round(availNum * priceUsd * 100) / 100,
+          gasSymbol,
+          gasBalanceFormatted: def.assetKey === "polygon:USDT" ? "—" : savedTok.toFixed(4),
+          gasHealthy: true,
+          staleRpcFallback: true,
+          error: errorMsg,
+        };
+      }
+    }
+  } catch {}
+  return null;
 }
 
 function parseHumanToAtomic(humanStr: string, decimals: number): bigint {
@@ -403,7 +460,16 @@ export async function getLiquidityBalances(): Promise<Record<PoolAssetDefinition
         });
       } catch (err: any) {
         const errMsg = err?.message || "Failed querying Polygon RPC";
-        const fallbackStatus = recoverFromLastKnownGood(def.assetKey, w.address, paused, priceUsd, errMsg);
+        const fallbackStatus = await recoverFromLastKnownGood(
+          def,
+          w.address,
+          paused,
+          priceUsd,
+          reservedAtomic,
+          minReserveAtomic,
+          minReserveHuman,
+          errMsg
+        );
         if (fallbackStatus) return fallbackStatus;
         return {
           assetKey: def.assetKey,
@@ -513,7 +579,16 @@ export async function getLiquidityBalances(): Promise<Record<PoolAssetDefinition
         });
       } catch (err: any) {
         const errMsg = err?.message || "Failed querying Solana RPC";
-        const fallbackStatus = recoverFromLastKnownGood(def.assetKey, w.address, paused, priceUsd, errMsg);
+        const fallbackStatus = await recoverFromLastKnownGood(
+          def,
+          w.address,
+          paused,
+          priceUsd,
+          reservedAtomic,
+          minReserveAtomic,
+          minReserveHuman,
+          errMsg
+        );
         if (fallbackStatus) return fallbackStatus;
         return {
           assetKey: def.assetKey,
@@ -619,7 +694,16 @@ export async function getLiquidityBalances(): Promise<Record<PoolAssetDefinition
       });
     } catch (err: any) {
       const errMsg = err?.message || "Failed querying Litecoin indexer";
-      const fallbackStatus = recoverFromLastKnownGood(def.assetKey, w.address, paused, priceUsd, errMsg);
+      const fallbackStatus = await recoverFromLastKnownGood(
+        def,
+        w.address,
+        paused,
+        priceUsd,
+        reservedAtomic,
+        minReserveAtomic,
+        minReserveHuman,
+        errMsg
+      );
       if (fallbackStatus) return fallbackStatus;
       return {
         assetKey: def.assetKey,

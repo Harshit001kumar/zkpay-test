@@ -38,8 +38,14 @@ export const LTC_DUST_THRESHOLD_SATOSHIS = 5460n;
 
 const DEFAULT_HEADERS = {
   Accept: "application/json",
-  "User-Agent": "ZkPay-SwapEngine/1.0",
+  "User-Agent":
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
 };
+
+const PUBLIC_TREZOR_BLOCKBOOKS = [
+  { key: "trezor1", baseUrl: "https://ltc1.trezor.io/api/v2" },
+  { key: "trezor2", baseUrl: "https://ltc2.trezor.io/api/v2" },
+] as const;
 
 function cleanEnv(val?: string): string | undefined {
   const s = (val || "").trim().replace(/^["']|["']$/g, "").trim();
@@ -91,9 +97,9 @@ function cacheRawTxBuffer(txid: string, buf: Buffer): Buffer {
   return buf;
 }
 
-// Short-TTL (4s) UTXO cache eliminates duplicate reserve-check + coin-selection calls 10ms apart
+// Short-TTL (12s) UTXO cache eliminates duplicate reserve-check + admin + coin-selection calls; busted immediately on payout/sweep
 const utxoBalanceCache = new Map<string, { result: LtcBalanceResult; fetchedAt: number }>();
-const UTXO_CACHE_TTL_MS = 4_000;
+const UTXO_CACHE_TTL_MS = 12_000;
 
 export function invalidateLtcAddressCache(address: string): void {
   const clean = (address || "").trim();
@@ -206,26 +212,47 @@ export async function fetchLtcRawTxBuffer(txid: string): Promise<Buffer> {
     } catch {}
   }
 
-  // 2. Blockchair Raw Transaction endpoint
-  if (!isProviderCooledDown("blockchair")) {
+  // 2. Public Trezor Blockbook cluster (ltc1.trezor.io / ltc2.trezor.io — no API key required)
+  for (const bb of PUBLIC_TREZOR_BLOCKBOOKS) {
+    if (isProviderCooledDown(bb.key)) continue;
+    for (const pathSuffix of [`tx-specific/${cleanId}`, `tx/${cleanId}`]) {
+      try {
+        const res = await fetch(`${bb.baseUrl}/${pathSuffix}`, {
+          headers: DEFAULT_HEADERS,
+          signal: AbortSignal.timeout(4500),
+        });
+        if (res.status === 429 || res.status === 403) {
+          markProviderRateLimited(bb.key, 60_000);
+          break;
+        }
+        if (res.ok) {
+          const d = await res.json();
+          if (typeof d?.hex === "string" && /^[0-9a-fA-F]{40,}$/.test(d.hex.trim())) {
+            return cacheRawTxBuffer(cleanId, Buffer.from(d.hex.trim(), "hex"));
+          }
+        }
+      } catch {}
+    }
+  }
+
+  // 3. LitecoinSpace / Custom Esplora
+  if (!isProviderCooledDown("esplora")) {
     try {
-      const keyParam = blockchairKey ? `?key=${encodeURIComponent(blockchairKey)}` : "";
-      const res = await fetch(
-        `https://api.blockchair.com/litecoin/raw/transaction/${cleanId}${keyParam}`,
-        { headers: DEFAULT_HEADERS, signal: AbortSignal.timeout(5500) }
-      );
-      if (res.status === 429 || res.status === 402) markProviderRateLimited("blockchair", 60_000);
-      if (res.ok) {
-        const d = await res.json();
-        const hex = d?.data?.[cleanId]?.raw_transaction || d?.data?.[cleanId.toLowerCase()]?.raw_transaction;
-        if (typeof hex === "string" && /^[0-9a-fA-F]{40,}$/.test(hex.trim())) {
-          return cacheRawTxBuffer(cleanId, Buffer.from(hex.trim(), "hex"));
+      const rawRes = await fetch(`${getEsploraBaseUrl()}/tx/${cleanId}/hex`, {
+        headers: DEFAULT_HEADERS,
+        signal: AbortSignal.timeout(5000),
+      });
+      if (rawRes.status === 429 || rawRes.status === 403) markProviderRateLimited("esplora", 45_000);
+      if (rawRes.ok) {
+        const hex = (await rawRes.text()).trim();
+        if (/^[0-9a-fA-F]{40,}$/.test(hex)) {
+          return cacheRawTxBuffer(cleanId, Buffer.from(hex, "hex"));
         }
       }
     } catch {}
   }
 
-  // 3. Tatum v3 (if TATUM_API_KEY configured)
+  // 4. Tatum v3 (if TATUM_API_KEY configured)
   if (tatumKey && !isProviderCooledDown("tatum")) {
     try {
       const res = await fetch(`https://api.tatum.io/v3/litecoin/transaction/${cleanId}`, {
@@ -242,18 +269,22 @@ export async function fetchLtcRawTxBuffer(txid: string): Promise<Buffer> {
     } catch {}
   }
 
-  // 4. LitecoinSpace / Custom Esplora
-  if (!isProviderCooledDown("esplora")) {
+  // 5. Blockchair Raw Transaction endpoint
+  if (!isProviderCooledDown("blockchair")) {
     try {
-      const rawRes = await fetch(`${getEsploraBaseUrl()}/tx/${cleanId}/hex`, {
-        headers: DEFAULT_HEADERS,
-        signal: AbortSignal.timeout(5000),
-      });
-      if (rawRes.status === 429) markProviderRateLimited("esplora", 45_000);
-      if (rawRes.ok) {
-        const hex = (await rawRes.text()).trim();
-        if (/^[0-9a-fA-F]{40,}$/.test(hex)) {
-          return cacheRawTxBuffer(cleanId, Buffer.from(hex, "hex"));
+      const keyParam = blockchairKey ? `?key=${encodeURIComponent(blockchairKey)}` : "";
+      const res = await fetch(
+        `https://api.blockchair.com/litecoin/raw/transaction/${cleanId}${keyParam}`,
+        { headers: DEFAULT_HEADERS, signal: AbortSignal.timeout(5500) }
+      );
+      if (res.status === 429 || res.status === 402 || res.status === 403 || res.status === 430) {
+        markProviderRateLimited("blockchair", 600_000);
+      }
+      if (res.ok) {
+        const d = await res.json();
+        const hex = d?.data?.[cleanId]?.raw_transaction || d?.data?.[cleanId.toLowerCase()]?.raw_transaction;
+        if (typeof hex === "string" && /^[0-9a-fA-F]{40,}$/.test(hex.trim())) {
+          return cacheRawTxBuffer(cleanId, Buffer.from(hex.trim(), "hex"));
         }
       }
     } catch {}
@@ -303,23 +334,17 @@ export async function isLtcTxConfirmed(txid: string): Promise<boolean> {
     } catch {}
   }
 
-  if (!isProviderCooledDown("blockchair")) {
+  for (const bb of PUBLIC_TREZOR_BLOCKBOOKS) {
+    if (isProviderCooledDown(bb.key)) continue;
     try {
-      const blockchairKey = getBlockchairApiKey();
-      const keyParam = blockchairKey ? `?key=${encodeURIComponent(blockchairKey)}` : "";
-      const res = await fetch(
-        `https://api.blockchair.com/litecoin/dashboards/transaction/${cleanId}${keyParam}`,
-        { headers: DEFAULT_HEADERS, signal: AbortSignal.timeout(4500) }
-      );
-      if (res.status === 429 || res.status === 402) markProviderRateLimited("blockchair", 60_000);
+      const res = await fetch(`${bb.baseUrl}/tx/${cleanId}`, {
+        headers: DEFAULT_HEADERS,
+        signal: AbortSignal.timeout(4500),
+      });
+      if (res.status === 429 || res.status === 403) markProviderRateLimited(bb.key, 60_000);
       if (res.ok) {
         const d = await res.json();
-        const blockId = Number(
-          d?.data?.[cleanId]?.transaction?.block_id ??
-            d?.data?.[cleanId.toLowerCase()]?.transaction?.block_id ??
-            -1
-        );
-        if (blockId > 0) return true;
+        if (Number(d?.confirmations || 0) >= 1) return true;
       }
     } catch {}
   }
@@ -330,10 +355,33 @@ export async function isLtcTxConfirmed(txid: string): Promise<boolean> {
         headers: DEFAULT_HEADERS,
         signal: AbortSignal.timeout(4500),
       });
-      if (res.status === 429) markProviderRateLimited("esplora", 45_000);
+      if (res.status === 429 || res.status === 403) markProviderRateLimited("esplora", 45_000);
       if (res.ok) {
         const d = await res.json();
         if (d?.status?.confirmed === true) return true;
+      }
+    } catch {}
+  }
+
+  if (!isProviderCooledDown("blockchair")) {
+    try {
+      const blockchairKey = getBlockchairApiKey();
+      const keyParam = blockchairKey ? `?key=${encodeURIComponent(blockchairKey)}` : "";
+      const res = await fetch(
+        `https://api.blockchair.com/litecoin/dashboards/transaction/${cleanId}${keyParam}`,
+        { headers: DEFAULT_HEADERS, signal: AbortSignal.timeout(4500) }
+      );
+      if (res.status === 429 || res.status === 402 || res.status === 403 || res.status === 430) {
+        markProviderRateLimited("blockchair", 600_000);
+      }
+      if (res.ok) {
+        const d = await res.json();
+        const blockId = Number(
+          d?.data?.[cleanId]?.transaction?.block_id ??
+            d?.data?.[cleanId.toLowerCase()]?.transaction?.block_id ??
+            -1
+        );
+        if (blockId > 0) return true;
       }
     } catch {}
   }
@@ -432,40 +480,35 @@ export async function getLtcBalanceAndUtxos(address: string): Promise<LtcBalance
     }
   }
 
-  // 2. Fallback: Blockchair Address Dashboard (returns confirmed + mempool UTXOs in 1 call)
-  if (!isProviderCooledDown("blockchair")) {
+  // 2. Public Trezor Blockbook cluster (ltc1.trezor.io & ltc2.trezor.io — free, datacenter-friendly)
+  for (const bb of PUBLIC_TREZOR_BLOCKBOOKS) {
+    if (isProviderCooledDown(bb.key)) continue;
     try {
-      const keyParam = blockchairKey
-        ? `?limit=0,100&key=${encodeURIComponent(blockchairKey)}`
-        : "?limit=0,100";
-      const bcRes = await fetch(
-        `https://api.blockchair.com/litecoin/dashboards/address/${cleanAddr}${keyParam}`,
-        { headers: DEFAULT_HEADERS, signal: AbortSignal.timeout(5500) }
-      );
-      if (bcRes.status === 429 || bcRes.status === 402) {
-        markProviderRateLimited("blockchair", 60_000);
-      } else if (bcRes.ok) {
-        const payload = await bcRes.json();
-        const entry = payload?.data?.[cleanAddr] || payload?.data?.[Object.keys(payload?.data || {})[0]];
-        if (entry && Array.isArray(entry.utxo)) {
+      const utxoRes = await fetch(`${bb.baseUrl}/utxo/${cleanAddr}`, {
+        method: "GET",
+        headers: DEFAULT_HEADERS,
+        signal: AbortSignal.timeout(5000),
+      });
+      if (utxoRes.status === 429 || utxoRes.status === 403) {
+        markProviderRateLimited(bb.key, 60_000);
+      } else if (utxoRes.ok) {
+        const rawUtxos = await utxoRes.json();
+        if (Array.isArray(rawUtxos)) {
           anyProviderSucceeded = true;
-          const bestBlock = Number(payload?.context?.state || 0);
           let confSum = 0n;
           let unconfSum = 0n;
           const utxos: LtcUtxo[] = [];
           const confirmedUtxos: LtcUtxo[] = [];
-          for (const u of entry.utxo) {
-            const val = BigInt(u.value || 0);
-            const blockId = Number(u.block_id ?? -1);
-            const isConfirmed = blockId > 0;
-            const confs =
-              isConfirmed && bestBlock >= blockId ? bestBlock - blockId + 1 : isConfirmed ? 1 : 0;
+          for (const u of rawUtxos) {
+            const val = BigInt(u.value || "0");
+            const confs = Number(u.confirmations ?? (Number(u.height) > 0 ? 1 : 0));
+            const isConfirmed = Number.isFinite(confs) && confs >= 1;
             const item: LtcUtxo = {
-              txid: String(u.transaction_hash),
-              vout: Number(u.index),
+              txid: u.txid,
+              vout: Number(u.vout),
               value: val,
               confirmed: isConfirmed,
-              confirmations: confs,
+              confirmations: Number.isFinite(confs) && confs >= 0 ? confs : 0,
             };
             utxos.push(item);
             if (isConfirmed) {
@@ -485,26 +528,26 @@ export async function getLtcBalanceAndUtxos(address: string): Promise<LtcBalance
         }
       }
     } catch (e) {
-      console.warn("[LTC] Blockchair query warning, falling back:", e);
+      console.warn(`[LTC] ${bb.key} Blockbook UTXO query warning, falling back:`, e);
     }
   }
 
-  // 3. Fallback: LitecoinSpace / Custom Esplora
+  // 3. Fallback: LitecoinSpace / Custom Esplora (lazy tipHeight only when confirmed UTXOs exist)
   if (!isProviderCooledDown("esplora")) {
     try {
-      const [utxoRes, tipHeight] = await Promise.all([
-        fetch(`${getEsploraBaseUrl()}/address/${cleanAddr}/utxo`, {
-          method: "GET",
-          headers: DEFAULT_HEADERS,
-          signal: AbortSignal.timeout(5000),
-        }),
-        getLtcTipHeight(),
-      ]);
-      if (utxoRes.status === 429) {
+      const utxoRes = await fetch(`${getEsploraBaseUrl()}/address/${cleanAddr}/utxo`, {
+        method: "GET",
+        headers: DEFAULT_HEADERS,
+        signal: AbortSignal.timeout(5000),
+      });
+      if (utxoRes.status === 429 || utxoRes.status === 403) {
         markProviderRateLimited("esplora", 45_000);
       } else if (utxoRes.ok) {
         anyProviderSucceeded = true;
         const rawUtxos = await utxoRes.json();
+        const hasConfirmed =
+          Array.isArray(rawUtxos) && rawUtxos.some((u: any) => Boolean(u?.status?.confirmed));
+        const tipHeight = hasConfirmed ? await getLtcTipHeight() : null;
         let total = 0n;
         let confirmedTotal = 0n;
         let unconfirmedTotal = 0n;
@@ -547,6 +590,63 @@ export async function getLtcBalanceAndUtxos(address: string): Promise<LtcBalance
       }
     } catch (e) {
       console.warn("[LTC] Esplora query warning, falling back:", e);
+    }
+  }
+
+  // 4. Fallback: Blockchair Address Dashboard (cooled down 10m on 429/402/403/430 cloud IP limits)
+  if (!isProviderCooledDown("blockchair")) {
+    try {
+      const keyParam = blockchairKey
+        ? `?limit=0,100&key=${encodeURIComponent(blockchairKey)}`
+        : "?limit=0,100";
+      const bcRes = await fetch(
+        `https://api.blockchair.com/litecoin/dashboards/address/${cleanAddr}${keyParam}`,
+        { headers: DEFAULT_HEADERS, signal: AbortSignal.timeout(5500) }
+      );
+      if (bcRes.status === 429 || bcRes.status === 402 || bcRes.status === 403 || bcRes.status === 430) {
+        markProviderRateLimited("blockchair", 600_000);
+      } else if (bcRes.ok) {
+        const payload = await bcRes.json();
+        const entry = payload?.data?.[cleanAddr] || payload?.data?.[Object.keys(payload?.data || {})[0]];
+        if (entry && Array.isArray(entry.utxo)) {
+          anyProviderSucceeded = true;
+          const bestBlock = Number(payload?.context?.state || 0);
+          let confSum = 0n;
+          let unconfSum = 0n;
+          const utxos: LtcUtxo[] = [];
+          const confirmedUtxos: LtcUtxo[] = [];
+          for (const u of entry.utxo) {
+            const val = BigInt(u.value || 0);
+            const blockId = Number(u.block_id ?? -1);
+            const isConfirmed = blockId > 0;
+            const confs =
+              isConfirmed && bestBlock >= blockId ? bestBlock - blockId + 1 : isConfirmed ? 1 : 0;
+            const item: LtcUtxo = {
+              txid: String(u.transaction_hash),
+              vout: Number(u.index),
+              value: val,
+              confirmed: isConfirmed,
+              confirmations: confs,
+            };
+            utxos.push(item);
+            if (isConfirmed) {
+              confSum += val;
+              confirmedUtxos.push(item);
+            } else {
+              unconfSum += val;
+            }
+          }
+          return storeAndReturn({
+            balanceSatoshis: confSum + unconfSum,
+            confirmedBalanceSatoshis: confSum,
+            unconfirmedBalanceSatoshis: unconfSum,
+            utxos,
+            confirmedUtxos,
+          });
+        }
+      }
+    } catch (e) {
+      console.warn("[LTC] Blockchair query warning, falling back:", e);
     }
   }
 
@@ -690,7 +790,32 @@ export async function broadcastLtcTransaction(rawTxHex: string): Promise<string>
     }
   }
 
-  // 2. Tatum v3 (if TATUM_API_KEY configured)
+  // 2. Public Trezor Blockbook cluster broadcast (ltc1.trezor.io & ltc2.trezor.io)
+  for (const bb of PUBLIC_TREZOR_BLOCKBOOKS) {
+    if (isProviderCooledDown(bb.key)) continue;
+    try {
+      const bbRes = await fetch(`${bb.baseUrl}/sendtx/`, {
+        method: "POST",
+        headers: { "Content-Type": "text/plain", "User-Agent": DEFAULT_HEADERS["User-Agent"] },
+        body: rawTxHex,
+        signal: AbortSignal.timeout(6500),
+      });
+      if (bbRes.status === 429 || bbRes.status === 403) {
+        markProviderRateLimited(bb.key, 60_000);
+        continue;
+      }
+      if (bbRes.ok) {
+        const data = await bbRes.json();
+        if (data?.result && /^[0-9a-fA-F]{64}$/.test(String(data.result).trim())) {
+          return String(data.result).trim();
+        }
+      }
+    } catch (e) {
+      console.warn(`[LTC] ${bb.key} Blockbook broadcast warning, falling back:`, e);
+    }
+  }
+
+  // 3. Tatum v3 (if TATUM_API_KEY configured)
   if (tatumKey && !isProviderCooledDown("tatum")) {
     try {
       const res = await fetch("https://api.tatum.io/v3/litecoin/broadcast", {
