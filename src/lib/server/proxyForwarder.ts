@@ -1456,6 +1456,7 @@ async function checkEvmDeposit(order: ProxySwapOrder): Promise<ProxySwapOrder> {
 
       let bundleTxHash = "";
       let gaslessFeeConfirmed = !hasSeparateFeeOutput;
+      let fallthroughToStandardErc20 = false;
       try {
         const bundleRes = await executeBundledGaslessUsdcTransfers({
           proxyAccount,
@@ -1467,94 +1468,106 @@ async function checkEvmDeposit(order: ProxySwapOrder): Promise<ProxySwapOrder> {
         bundleTxHash = bundleRes.txHash;
         gaslessFeeConfirmed = hasSeparateFeeOutput ? bundleRes.feeConfirmed : false;
       } catch (gaslessErr: any) {
-        console.error(`[ProxyForwarder] Gasless USDC transfer failed for order ${order.swapId}:`, gaslessErr?.message || gaslessErr);
-        const revertedOrder = await updateProxySwapOrder(order.swapId, {
-          status: "PENDING_DEPOSIT",
-          lastAttemptAt: Date.now(),
-          error: `Gasless USDC transfer failed: ${gaslessErr?.message || gaslessErr}`,
-        }).catch(() => null);
-        return revertedOrder || order;
-      }
-
-      const gaslessBroadcastTs = Date.now();
-      await updateProxySwapOrder(order.swapId, {
-        forwardTxHash: bundleTxHash,
-        forwardBroadcastAt: gaslessBroadcastTs,
-        lastAttemptAt: gaslessBroadcastTs,
-      }).catch(() => {});
-
-      notifyNearIntentsDepositSubmit(order.solverDepositAddress, bundleTxHash).catch(() => {});
-      const bundleReceipt = await publicClient
-        .waitForTransactionReceipt({ hash: bundleTxHash as `0x${string}`, timeout: 45_000 })
-        .catch(() => null);
-
-      if (bundleReceipt && bundleReceipt.status !== "success") {
-        console.error(`[ProxyForwarder] ✗ Gasless USDC transfer reverted on-chain (${bundleTxHash}) for order ${order.swapId}`);
-        const revertedOrder = await updateProxySwapOrder(order.swapId, {
-          status: "PENDING_DEPOSIT",
-          forwardTxHash: undefined,
-          forwardBroadcastAt: undefined,
-          lastAttemptAt: Date.now(),
-          error: `Gasless USDC transfer ${bundleTxHash} reverted on-chain.`,
-        }).catch(() => null);
-        return revertedOrder || order;
-      }
-
-      if (!bundleReceipt) {
-        const postBal = (await publicClient
-          .readContract({
-            address: tokenAddress,
-            abi: ERC20_ABI,
-            functionName: "balanceOf",
-            args: [proxyAddress],
-          })
-          .catch(() => tokenBalance)) as bigint;
-        if (postBal >= tokenBalance) {
-          console.warn(`[ProxyForwarder] Gasless USDC transfer ${bundleTxHash} receipt pending confirmation for order ${order.swapId}.`);
-          const pendingOrder = await updateProxySwapOrder(order.swapId, {
+        const errMsg = String(gaslessErr?.message || gaslessErr);
+        if (/confirmation timed out/i.test(errMsg)) {
+          console.error(`[ProxyForwarder] Gasless USDC transfer timed out for order ${order.swapId}:`, errMsg);
+          const revertedOrder = await updateProxySwapOrder(order.swapId, {
             status: "PENDING_DEPOSIT",
-            forwardTxHash: bundleTxHash,
             lastAttemptAt: Date.now(),
-            error: `Gasless USDC transfer ${bundleTxHash} awaiting receipt confirmation.`,
+            error: `Gasless USDC transfer failed: ${errMsg}`,
           }).catch(() => null);
-          return pendingOrder || order;
+          return revertedOrder || order;
         }
+        console.warn(
+          `[ProxyForwarder] Gasless USDC transfer failed for order ${order.swapId} on ${chainKey}, falling back to standard ERC-20:`,
+          errMsg
+        );
+        fallthroughToStandardErc20 = true;
       }
 
-      console.log(`[ProxyForwarder] ✓ Bundled gasless USDC transfer confirmed: ${bundleTxHash}`);
-
-      if (hasSeparateFeeOutput && !gaslessFeeConfirmed) {
-        console.warn(
-          `[ProxyForwarder] Solver paid (${bundleTxHash}) for ${order.swapId}, but sequential fee transfer did not confirm; queuing fee reconciliation.`
-        );
-        const pendingFeeOrder = await updateProxySwapOrder(order.swapId, {
-          status: "PENDING_DEPOSIT",
+      if (!fallthroughToStandardErc20) {
+        const gaslessBroadcastTs = Date.now();
+        await updateProxySwapOrder(order.swapId, {
           forwardTxHash: bundleTxHash,
           forwardBroadcastAt: gaslessBroadcastTs,
-          feeConfirmedOnChain: false,
-          lastAttemptAt: Date.now(),
-          error: "Solver funded; remaining USDC fee queued for automatic sweep.",
-        }).catch(() => null);
-        return pendingFeeOrder || order;
+          lastAttemptAt: gaslessBroadcastTs,
+        }).catch(() => {});
+
+        notifyNearIntentsDepositSubmit(order.solverDepositAddress, bundleTxHash).catch(() => {});
+        const bundleReceipt = await publicClient
+          .waitForTransactionReceipt({ hash: bundleTxHash as `0x${string}`, timeout: 45_000 })
+          .catch(() => null);
+
+        if (bundleReceipt && bundleReceipt.status !== "success") {
+          console.warn(
+            `[ProxyForwarder] ✗ Gasless USDC transfer reverted on-chain (${bundleTxHash}) for order ${order.swapId}, falling back to standard ERC-20.`
+          );
+          await updateProxySwapOrder(order.swapId, {
+            forwardTxHash: undefined,
+            forwardBroadcastAt: undefined,
+            lastAttemptAt: Date.now(),
+          }).catch(() => {});
+          order.forwardTxHash = undefined;
+          order.forwardBroadcastAt = undefined;
+          fallthroughToStandardErc20 = true;
+        } else {
+          if (!bundleReceipt) {
+            const postBal = (await publicClient
+              .readContract({
+                address: tokenAddress,
+                abi: ERC20_ABI,
+                functionName: "balanceOf",
+                args: [proxyAddress],
+              })
+              .catch(() => tokenBalance)) as bigint;
+            if (postBal >= tokenBalance) {
+              console.warn(`[ProxyForwarder] Gasless USDC transfer ${bundleTxHash} receipt pending confirmation for order ${order.swapId}.`);
+              const pendingOrder = await updateProxySwapOrder(order.swapId, {
+                status: "PENDING_DEPOSIT",
+                forwardTxHash: bundleTxHash,
+                lastAttemptAt: Date.now(),
+                error: `Gasless USDC transfer ${bundleTxHash} awaiting receipt confirmation.`,
+              }).catch(() => null);
+              return pendingOrder || order;
+            }
+          }
+
+          console.log(`[ProxyForwarder] ✓ Bundled gasless USDC transfer confirmed: ${bundleTxHash}`);
+
+          if (hasSeparateFeeOutput && !gaslessFeeConfirmed) {
+            console.warn(
+              `[ProxyForwarder] Solver paid (${bundleTxHash}) for ${order.swapId}, but sequential fee transfer did not confirm; queuing fee reconciliation.`
+            );
+            const pendingFeeOrder = await updateProxySwapOrder(order.swapId, {
+              status: "PENDING_DEPOSIT",
+              forwardTxHash: bundleTxHash,
+              forwardBroadcastAt: gaslessBroadcastTs,
+              feeConfirmedOnChain: false,
+              lastAttemptAt: Date.now(),
+              error: "Solver funded; remaining USDC fee queued for automatic sweep.",
+            }).catch(() => null);
+            return pendingFeeOrder || order;
+          }
+
+          const updated = await updateProxySwapOrder(order.swapId, {
+            status: "FORWARDED",
+            totalAmountIn: tokenBalance.toString(),
+            netSwapAmount: netTokenUnits.toString(),
+            feeAmount: (gaslessFeeConfirmed ? totalFeeUnits : 0n).toString(),
+            fixedFeeAmount: (gaslessFeeConfirmed ? fixedFeeUnits : 0n).toString(),
+            zkpayFeeAmount: (gaslessFeeConfirmed ? zkpayFeeUnits : 0n).toString(),
+            partnerFeeAmount: (gaslessFeeConfirmed ? partnerFeeUnits : 0n).toString(),
+            depositTxHash: bundleTxHash,
+            feeTxHash: gaslessFeeConfirmed ? bundleTxHash : undefined,
+            feeConfirmedOnChain: gaslessFeeConfirmed,
+            forwardTxHash: bundleTxHash,
+            lastAttemptAt: Date.now(),
+            error: undefined,
+          });
+
+          return updated || order;
+        }
       }
-
-      const updated = await updateProxySwapOrder(order.swapId, {
-        status: "FORWARDED",
-        totalAmountIn: tokenBalance.toString(),
-        netSwapAmount: netTokenUnits.toString(),
-        feeAmount: (gaslessFeeConfirmed ? totalFeeUnits : 0n).toString(),
-        fixedFeeAmount: (gaslessFeeConfirmed ? fixedFeeUnits : 0n).toString(),
-        zkpayFeeAmount: (gaslessFeeConfirmed ? zkpayFeeUnits : 0n).toString(),
-        partnerFeeAmount: (gaslessFeeConfirmed ? partnerFeeUnits : 0n).toString(),
-        depositTxHash: bundleTxHash,
-        feeTxHash: gaslessFeeConfirmed ? bundleTxHash : undefined,
-        feeConfirmedOnChain: gaslessFeeConfirmed,
-        forwardTxHash: bundleTxHash,
-        lastAttemptAt: Date.now(),
-        error: undefined,
-      });
-
-      return updated || order;
     }
 
     // ── LEGACY PATH: Dynamic Live Gas advance to proxy (for USDT, DAI, etc.) ──
