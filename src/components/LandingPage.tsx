@@ -22,7 +22,7 @@ interface LandingPageProps {
 const NAV_LINKS = [
   { label: "Swap", href: "#swap" },
   { label: "How it works", href: "#how" },
-  { label: "Network", href: "#network" },
+  { label: "Live", href: "/live" },
   { label: "Developers", href: "#developers" },
   { label: "Docs", href: "/docs" },
 ];
