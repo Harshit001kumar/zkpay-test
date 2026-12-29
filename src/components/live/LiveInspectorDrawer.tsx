@@ -32,9 +32,26 @@ export default function LiveInspectorDrawer({
       ? data?.chains.find((c) => c.id === selected.id) || null
       : null;
 
+  const parsedCorridorId =
+    selected?.type === "corridor" && selected.id.includes("->")
+      ? selected.id.split("->")
+      : null;
+
   const corridor =
     selected?.type === "corridor"
-      ? data?.corridors.find((c) => c.id === selected.id) || null
+      ? data?.corridors.find((c) => c.id === selected.id) ||
+        (parsedCorridorId && parsedCorridorId[0] && parsedCorridorId[1]
+          ? {
+              id: selected.id,
+              fromChain: parsedCorridorId[0],
+              toChain: parsedCorridorId[1],
+              volumeUsd: 0,
+              count: 0,
+              instantCount: 0,
+              topPair: `${chainVisual(parsedCorridorId[0]).code} → ${chainVisual(parsedCorridorId[1]).code}`,
+              sharePct: 0,
+            }
+          : null)
       : null;
 
   const isOpen = Boolean(selected && data && (chain || corridor));

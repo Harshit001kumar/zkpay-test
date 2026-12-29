@@ -9,13 +9,13 @@ import {
   ArrowRight,
   ArrowUpRight,
   Globe2,
+  Grid3x3,
   List,
-  Radio,
-  RotateCw,
+  Radar,
   Zap,
 } from "lucide-react";
 import { chainVisual } from "@/lib/chainVisuals";
-import KineticFlowCanvas from "./KineticFlowCanvas";
+import RadarLockMatrix from "./RadarLockMatrix";
 import LiveInspectorDrawer from "./LiveInspectorDrawer";
 import {
   type LiveTelemetryWindow,
@@ -76,9 +76,8 @@ export default function LiveObservatoryClient() {
     return swaps.filter((s) => s.fromChain === tapeFilter || s.toChain === tapeFilter);
   }, [data, tapeFilter]);
 
-  const handleReplayPulse = () => {
+  const handleRadarSweep = () => {
     setView("map");
-    setSelected(null);
     setPulseTrigger((n) => n + 1);
   };
 
@@ -204,18 +203,18 @@ export default function LiveObservatoryClient() {
           {view === "map" && (
             <motion.div
               key="view-map"
-              initial={reduce ? false : { opacity: 0 }}
-              animate={{ opacity: 1 }}
-              exit={reduce ? undefined : { opacity: 0 }}
+              initial={reduce ? false : { opacity: 0, y: 10 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={reduce ? undefined : { opacity: 0, y: -6 }}
               transition={{ duration: 0.25 }}
-              className="flex-1 w-full min-h-[540px] sm:min-h-[600px] flex items-center justify-center px-2 sm:px-6"
+              className="flex-1 w-full flex items-center justify-center pt-5 sm:pt-8"
             >
-              <KineticFlowCanvas
+              <RadarLockMatrix
                 chains={data?.chains || []}
                 corridors={data?.corridors || []}
                 selected={selected}
                 onSelect={setSelected}
-                pulseTrigger={pulseTrigger}
+                sweepTrigger={pulseTrigger}
                 loading={loading}
               />
             </motion.div>
@@ -457,8 +456,8 @@ export default function LiveObservatoryClient() {
                 : "text-[#c6c6cd] hover:bg-white/[0.06]"
             }`}
           >
-            <Radio className="w-3.5 h-3.5" />
-            <span>Flow</span>
+            <Grid3x3 className="w-3.5 h-3.5" />
+            <span>Radar</span>
           </button>
 
           <button
@@ -491,13 +490,13 @@ export default function LiveObservatoryClient() {
 
           <button
             type="button"
-            onClick={handleReplayPulse}
-            title="Replay flow pulse"
-            aria-label="Replay flow pulse"
+            onClick={handleRadarSweep}
+            title="Trigger radar sweep"
+            aria-label="Trigger radar sweep"
             className="h-10 px-3 sm:px-3.5 rounded-full inline-flex items-center gap-1.5 text-xs font-medium text-[#34d399] hover:bg-[#34d399]/10 active:scale-[0.97] transition"
           >
-            <RotateCw className="w-3.5 h-3.5" />
-            <span className="hidden sm:inline">Pulse</span>
+            <Radar className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">Sweep</span>
           </button>
         </nav>
       </div>
