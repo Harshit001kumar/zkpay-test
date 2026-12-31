@@ -4670,6 +4670,14 @@ export async function runProxySweeperTick(): Promise<{ checked: number; processe
       console.warn("[ProxySweeperDaemon] Direct paylink watch polling warning:", directPollErr);
     }
 
+    // Phase 4b: Reconcile any in-flight automatic partner payouts (never re-sends funds)
+    try {
+      const { reconcileStuckAutoPayouts } = await import("./partnerAutoPayout");
+      processed += await reconcileStuckAutoPayouts();
+    } catch (autoPayoutErr) {
+      console.warn("[ProxySweeperDaemon] Auto partner payout reconcile warning:", autoPayoutErr);
+    }
+
     // Phase 5: Automatic once-daily 24h Discord review (0ms in-memory check after day is sent)
     maybeSendDailyDiscordReview().catch(() => {});
   } catch (daemonErr) {

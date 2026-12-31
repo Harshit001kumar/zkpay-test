@@ -79,10 +79,10 @@ interface PartnerSwapTx {
 }
 
 const PAYOUT_OPTIONS = [
-  { id: "usdc-base", asset: "USDC", chain: "Base", code: "USDC", placeholder: "0x..." },
-  { id: "usdt-polygon", asset: "USDT", chain: "Polygon", code: "USDT", placeholder: "0x..." },
-  { id: "sol", asset: "SOL", chain: "Solana", code: "SOL", placeholder: "Base58 address (e.g. 7vN2...)" },
-  { id: "ltc", asset: "LTC", chain: "Litecoin", code: "LTC", placeholder: "Litecoin address (L..., M..., ltc1...)" },
+  { id: "usdt-polygon", asset: "USDT", chain: "Polygon", code: "USDT", mode: "Auto", placeholder: "0x..." },
+  { id: "sol", asset: "SOL", chain: "Solana", code: "SOL", mode: "Auto", placeholder: "Base58 address (e.g. 7vN2...)" },
+  { id: "ltc", asset: "LTC", chain: "Litecoin", code: "LTC", mode: "Manual", placeholder: "Litecoin address (L..., M..., ltc1...)" },
+  { id: "usdc-base", asset: "USDC", chain: "Base", code: "USDC", mode: "Manual", placeholder: "0x..." },
 ] as const;
 
 export default function PartnerDashboard() {
@@ -105,8 +105,7 @@ export default function PartnerDashboard() {
 
   // Payout Modal State
   const [isModalOpen, setIsModalOpen] = useState(false);
-  const [payoutOption, setPayoutOption] = useState<"ltc" | "sol" | "usdt-polygon" | "usdc-base">("usdc-base");
-  const [payoutAmount, setPayoutAmount] = useState<string>("");
+  const [payoutOption, setPayoutOption] = useState<"ltc" | "sol" | "usdt-polygon" | "usdc-base">("usdt-polygon");
   const [payoutAddress, setPayoutAddress] = useState<string>("");
   const [submittingPayout, setSubmittingPayout] = useState(false);
   const [payoutError, setPayoutError] = useState<string | null>(null);
@@ -158,20 +157,14 @@ export default function PartnerDashboard() {
     }
   }, [ready, authenticated, loadDashboardData]);
 
-  // Submit Payout Request
+  // Submit Full-Balance Payout Request
   const handleRequestPayout = async (e: React.FormEvent) => {
     e.preventDefault();
     setPayoutError(null);
     setPayoutSuccess(null);
 
-    const amt = parseFloat(payoutAmount);
-    if (isNaN(amt) || amt < 1.0) {
-      setPayoutError("Minimum payout amount is $1.00 USD.");
-      return;
-    }
-
-    if (!balance || amt > balance.availableBalanceUsd + 0.0001) {
-      setPayoutError("Requested amount exceeds available balance.");
+    if (!balance || balance.availableBalanceUsd < 1.0) {
+      setPayoutError("Minimum withdrawal balance is $1.00 USD.");
       return;
     }
 
@@ -190,7 +183,6 @@ export default function PartnerDashboard() {
           Authorization: `Bearer ${token}`,
         },
         body: JSON.stringify({
-          amountUsd: amt,
           payoutOption,
           destinationAddress: payoutAddress.trim(),
         }),
@@ -201,14 +193,16 @@ export default function PartnerDashboard() {
         throw new Error(data.error || "Failed to submit payout request");
       }
 
-      setPayoutSuccess(`Payout request for $${amt.toFixed(2)} USD submitted successfully!`);
-      setPayoutAmount("");
+      setPayoutSuccess(
+        data.message ||
+          `Withdrawal of $${balance.availableBalanceUsd.toFixed(2)} USD submitted!`
+      );
       setPayoutAddress("");
       loadDashboardData(true);
       setTimeout(() => {
         setIsModalOpen(false);
         setPayoutSuccess(null);
-      }, 1500);
+      }, 2200);
     } catch (err: any) {
       setPayoutError(err.message || "Failed to submit payout request.");
     } finally {
@@ -668,8 +662,19 @@ export default function PartnerDashboard() {
                       <span className="w-8 h-8 rounded-lg bg-surface-container-high border border-outline-variant flex items-center justify-center font-bold text-[10px] text-on-surface">
                         {opt.code}
                       </span>
-                      <div>
-                        <div className="font-semibold text-on-surface leading-tight">{opt.asset}</div>
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center justify-between gap-1">
+                          <span className="font-semibold text-on-surface leading-tight">{opt.asset}</span>
+                          <span
+                            className={`text-[9px] font-mono uppercase px-1.5 py-0.5 rounded ${
+                              opt.mode === "Auto"
+                                ? "bg-emerald-500/15 text-emerald-400"
+                                : "bg-surface-container-high text-on-surface-variant"
+                            }`}
+                          >
+                            {opt.mode}
+                          </span>
+                        </div>
                         <div className="text-[10px] text-on-surface-variant leading-tight">{opt.chain}</div>
                       </div>
                     </button>
@@ -677,39 +682,21 @@ export default function PartnerDashboard() {
                 </div>
               </div>
 
-              {/* Amount Input */}
-              <div>
-                <div className="flex items-center justify-between mb-1.5">
-                  <label className="text-xs font-medium text-on-surface-variant">
-                    Amount (USD)
-                  </label>
-                  <span className="text-xs text-on-surface-variant">
-                    Available: <span className="font-mono text-on-surface">${balance ? balance.availableBalanceUsd.toFixed(2) : "0.00"}</span>
+              {/* Read-only Full Balance Summary (No partial amount input) */}
+              <div className="p-3 rounded-xl bg-surface border border-outline-variant flex items-center justify-between gap-2">
+                <div>
+                  <span className="text-[10px] uppercase tracking-wider text-on-surface-variant block">
+                    Full Balance Withdrawal
+                  </span>
+                  <span className="text-[11px] text-on-surface-variant">
+                    {payoutOption === "sol" || payoutOption === "usdt-polygon"
+                      ? "Instant auto payout (manual fallback if needed)"
+                      : "Processed manually by admin"}
                   </span>
                 </div>
-                <div className="relative">
-                  <span className="absolute left-3 top-2.5 text-on-surface-variant text-xs">$</span>
-                  <input
-                    type="number"
-                    step="any"
-                    min="1.00"
-                    max={balance?.availableBalanceUsd || 0}
-                    value={payoutAmount}
-                    onChange={(e) => setPayoutAmount(e.target.value)}
-                    placeholder="1.00"
-                    required
-                    className="w-full pl-7 pr-16 py-2.5 bg-surface border border-outline-variant rounded-xl text-on-surface text-sm font-mono focus:outline-none focus:border-secondary transition-colors"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (balance) setPayoutAmount(balance.availableBalanceUsd.toString());
-                    }}
-                    className="absolute right-2 top-2 px-2 py-1 bg-surface-container-high hover:bg-surface border border-outline-variant text-on-surface-variant hover:text-on-surface rounded-md text-[10px] font-medium"
-                  >
-                    MAX
-                  </button>
-                </div>
+                <span className="text-lg font-bold font-mono text-on-surface tabular-nums shrink-0">
+                  ${balance ? balance.availableBalanceUsd.toFixed(2) : "0.00"}
+                </span>
               </div>
 
               {/* Destination Address */}
@@ -755,7 +742,9 @@ export default function PartnerDashboard() {
                     <span>Submitting request…</span>
                   </>
                 ) : (
-                  <span>Submit payout request</span>
+                  <span>
+                    Withdraw all (${balance ? balance.availableBalanceUsd.toFixed(2) : "0.00"})
+                  </span>
                 )}
               </button>
             </form>

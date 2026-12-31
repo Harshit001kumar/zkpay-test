@@ -65,6 +65,16 @@ export interface PartnerPayoutRequest {
   txHash?: string;
   adminNote?: string;
   deductedTokens?: Record<string, number>;
+  autoPayout?: boolean;
+  autoPayoutMode?: "DIRECT" | "CROSS_ASSET_SWAP";
+  autoPayoutNote?: string;
+  broadcastAt?: number;
+  sourceAssetKey?: "ltc:LTC" | "sol:SOL" | "polygon:USDT";
+  sourceAmountAtomic?: string;
+  sourceTxHash?: string;
+  sourceBroadcastAt?: number;
+  swapDepositAddress?: string;
+  swapExpiresAt?: number;
   createdAt: number;
   processedAt?: number;
   processedBy?: string;
@@ -660,21 +670,17 @@ export async function creditPartnerFeeOnSettlement(order: ProxySwapOrder): Promi
 }
 
 /**
- * Partner submits a payout request.
- * Atomically deducts from availableBalanceUsd and adds to pendingPayoutUsd.
+ * Partner submits a FULL-BALANCE payout request.
+ * Always withdraws 100% of live available balance (ignores any client-supplied partial amount),
+ * zeroes all tokenBalances atomically, and allows at most 1 active PENDING/PROCESSING ticket per partner.
  */
 export async function requestPartnerPayout(params: {
   userId: string;
   partnerWalletAddress?: string;
-  amountUsd: number;
   payoutOption: "ltc" | "sol" | "usdt-polygon" | "usdc-base";
   destinationAddress: string;
 }): Promise<PartnerPayoutRequest> {
-  const { userId, partnerWalletAddress, amountUsd, payoutOption, destinationAddress } = params;
-
-  if (typeof amountUsd !== "number" || !Number.isFinite(amountUsd) || amountUsd < MIN_PAYOUT_AMOUNT_USD) {
-    throw new Error(`Minimum payout request is $${MIN_PAYOUT_AMOUNT_USD.toFixed(2)} USD.`);
-  }
+  const { userId, partnerWalletAddress, payoutOption, destinationAddress } = params;
 
   const opt = SUPPORTED_PAYOUT_OPTIONS.find((o) => o.id === payoutOption);
   if (!opt) {
@@ -692,99 +698,89 @@ export async function requestPartnerPayout(params: {
   if (!db && strictDb) {
     throw new Error("Database temporarily unavailable. Please retry shortly.");
   }
-  const roundedAmount = Math.round(amountUsd * 10000) / 10000;
+
+  let roundedAmount = 0;
   let deductedTokens: Record<string, number> = {};
 
   if (db) {
     const activePendingCount = await db
       .collection("partner_payout_requests")
       .countDocuments({ partnerUserId: userId, status: { $in: ["PENDING", "PROCESSING"] } });
-    if (activePendingCount >= 3) {
-      throw new Error("Maximum of 3 pending payout requests allowed at a time.");
+    if (activePendingCount > 0) {
+      throw new Error("You already have a withdrawal in progress. Please wait for it to finish.");
     }
 
     const rawBalRec = await db
       .collection<PartnerBalanceRecord>("partner_balances")
       .findOne({ userId } as any);
     if (!rawBalRec) {
-      throw new Error("Insufficient available balance for this payout request.");
+      throw new Error(`Minimum withdrawal is $${MIN_PAYOUT_AMOUNT_USD.toFixed(2)} USD.`);
     }
     const balRec: PartnerBalanceRecord = await hydratePartnerTokenBalancesIfMissing(db, rawBalRec);
     const syms = Object.keys(balRec.tokenBalances || {});
     const { livePrices, fallbackRates } = await fetchLiveAndFallbackPricesForPartner(db, userId, syms);
     const evaluated = evaluatePartnerBalanceWithPrices(balRec, livePrices, fallbackRates);
 
-    if (evaluated.availableBalanceUsd + 0.0001 < roundedAmount) {
-      throw new Error("Insufficient available balance for this payout request.");
+    roundedAmount = round4(evaluated.availableBalanceUsd);
+    if (roundedAmount < MIN_PAYOUT_AMOUNT_USD) {
+      throw new Error(`Minimum withdrawal is $${MIN_PAYOUT_AMOUNT_USD.toFixed(2)} USD (available: $${roundedAmount.toFixed(2)}).`);
     }
 
-    const deductFraction =
-      evaluated.availableBalanceUsd > 0
-        ? Math.min(1, roundedAmount / evaluated.availableBalanceUsd)
-        : 1;
-
+    const zeroedTokenBalances: Record<string, number> = {};
     const filterGuard: Record<string, any> = { userId };
-    const incFields: Record<string, number> = {
-      pendingPayoutUsd: roundedAmount,
-    };
 
     for (const [sym, tokAmt] of Object.entries(evaluated.tokenBalances || {})) {
-      if (tokAmt <= 1e-12) continue;
-      const toDeduct = deductFraction >= 0.999999 ? tokAmt : tokAmt * deductFraction;
-      if (toDeduct <= 0) continue;
-      deductedTokens[sym] = toDeduct;
-      filterGuard[`tokenBalances.${sym}`] = { $gte: toDeduct - 1e-9 };
-      incFields[`tokenBalances.${sym}`] = -toDeduct;
+      const cleanSym = sanitizeSymbolKey(sym);
+      zeroedTokenBalances[cleanSym] = 0;
+      if (tokAmt > 1e-12) {
+        deductedTokens[cleanSym] = tokAmt;
+        // Guard against concurrent credits/debits changing the token balance mid-request
+        filterGuard[`tokenBalances.${cleanSym}`] = { $gte: tokAmt - 1e-9 };
+      }
     }
 
-    const remainingAvailUsd = round4(Math.max(0, evaluated.availableBalanceUsd - roundedAmount));
     const updateRes = await db.collection("partner_balances").updateOne(filterGuard, {
-      $inc: incFields,
+      $inc: {
+        pendingPayoutUsd: roundedAmount,
+      },
       $set: {
-        availableBalanceUsd: remainingAvailUsd,
+        availableBalanceUsd: 0,
+        tokenBalances: zeroedTokenBalances,
         totalEarnedUsd: round4(
-          remainingAvailUsd + (evaluated.pendingPayoutUsd + roundedAmount) + evaluated.totalWithdrawnUsd
+          (evaluated.pendingPayoutUsd + roundedAmount) + evaluated.totalWithdrawnUsd
         ),
         updatedAt: Date.now(),
       },
     });
 
     if (updateRes.matchedCount === 0) {
-      throw new Error("Insufficient available balance for this payout request.");
-    }
-
-    for (const sym of Object.keys(deductedTokens)) {
-      await db
-        .collection("partner_balances")
-        .updateOne(
-          { userId, [`tokenBalances.${sym}`]: { $lt: 0 } },
-          { $set: { [`tokenBalances.${sym}`]: 0 } }
-        )
-        .catch(() => {});
+      throw new Error("Balance changed while submitting withdrawal. Please retry.");
     }
   } else {
+    const activeMem = Array.from(memoryPayouts.values()).some(
+      (p) => p.partnerUserId === userId && (p.status === "PENDING" || p.status === "PROCESSING")
+    );
+    if (activeMem) {
+      throw new Error("You already have a withdrawal in progress. Please wait for it to finish.");
+    }
     const memBal = memoryBalances.get(userId);
     if (!memBal) {
-      throw new Error("Insufficient available balance.");
+      throw new Error(`Minimum withdrawal is $${MIN_PAYOUT_AMOUNT_USD.toFixed(2)} USD.`);
     }
     const syms = Object.keys(memBal.tokenBalances || {});
     const { livePrices, fallbackRates } = await fetchLiveAndFallbackPricesForPartner(null, userId, syms);
     const evaluated = evaluatePartnerBalanceWithPrices(memBal, livePrices, fallbackRates);
-    if (evaluated.availableBalanceUsd + 0.0001 < roundedAmount) {
-      throw new Error("Insufficient available balance.");
+    roundedAmount = round4(evaluated.availableBalanceUsd);
+    if (roundedAmount < MIN_PAYOUT_AMOUNT_USD) {
+      throw new Error(`Minimum withdrawal is $${MIN_PAYOUT_AMOUNT_USD.toFixed(2)} USD.`);
     }
-    const deductFraction =
-      evaluated.availableBalanceUsd > 0
-        ? Math.min(1, roundedAmount / evaluated.availableBalanceUsd)
-        : 1;
     memBal.tokenBalances = memBal.tokenBalances || {};
     for (const [sym, tokAmt] of Object.entries(evaluated.tokenBalances || {})) {
-      if (tokAmt <= 1e-12) continue;
-      const toDeduct = deductFraction >= 0.999999 ? tokAmt : tokAmt * deductFraction;
-      deductedTokens[sym] = toDeduct;
-      memBal.tokenBalances[sym] = Math.max(0, (memBal.tokenBalances[sym] || 0) - toDeduct);
+      const cleanSym = sanitizeSymbolKey(sym);
+      if (tokAmt > 1e-12) deductedTokens[cleanSym] = tokAmt;
+      memBal.tokenBalances[cleanSym] = 0;
     }
-    memBal.availableBalanceUsd = round4(Math.max(0, evaluated.availableBalanceUsd - roundedAmount));
+    memBal.availableBalanceUsd = 0;
     memBal.pendingPayoutUsd += roundedAmount;
     memBal.updatedAt = Date.now();
   }
@@ -1066,4 +1062,185 @@ export async function rejectAdminPayout(
   }
 
   return ticket;
+}
+
+// ── Atomic Auto-Payout State Helpers (Strict Anti-Double-Pay Guards) ──
+
+/**
+ * Atomically claims a PENDING payout ticket for automatic execution.
+ * Fails if already PROCESSING/COMPLETED/REJECTED or if ANY txHash/sourceTxHash exists.
+ */
+export async function claimPendingPayoutForAutoExecution(
+  payoutId: string
+): Promise<PartnerPayoutRequest | null> {
+  const db = await getMongoDb();
+  const now = Date.now();
+  if (db) {
+    const res = await db.collection<PartnerPayoutRequest>("partner_payout_requests").findOneAndUpdate(
+      {
+        id: payoutId,
+        status: "PENDING",
+        txHash: { $exists: false },
+        sourceTxHash: { $exists: false },
+      } as any,
+      {
+        $set: {
+          status: "PROCESSING",
+          autoPayout: true,
+          processedAt: now,
+        },
+      } as any,
+      { returnDocument: "after" }
+    );
+    const doc = res && typeof res === "object" && "value" in res ? (res as any).value : res;
+    if (doc) memoryPayouts.set(payoutId, doc);
+    return (doc as PartnerPayoutRequest) || null;
+  }
+
+  const mem = memoryPayouts.get(payoutId);
+  if (!mem || mem.status !== "PENDING" || mem.txHash || mem.sourceTxHash) return null;
+  mem.status = "PROCESSING";
+  mem.autoPayout = true;
+  mem.processedAt = now;
+  return mem;
+}
+
+/**
+ * Persists swap-fallback quote details BEFORE sending any funds from the alternate hot wallet.
+ */
+export async function recordPayoutSwapIntent(
+  payoutId: string,
+  fields: {
+    sourceAssetKey: "ltc:LTC" | "sol:SOL" | "polygon:USDT";
+    sourceAmountAtomic: string;
+    swapDepositAddress: string;
+    swapExpiresAt: number;
+  }
+): Promise<void> {
+  const db = await getMongoDb();
+  const setFields = {
+    autoPayoutMode: "CROSS_ASSET_SWAP" as const,
+    sourceAssetKey: fields.sourceAssetKey,
+    sourceAmountAtomic: fields.sourceAmountAtomic,
+    swapDepositAddress: fields.swapDepositAddress,
+    swapExpiresAt: fields.swapExpiresAt,
+  };
+  if (db) {
+    await db
+      .collection("partner_payout_requests")
+      .updateOne({ id: payoutId, status: "PROCESSING" }, { $set: setFields });
+  }
+  const mem = memoryPayouts.get(payoutId);
+  if (mem && mem.status === "PROCESSING") {
+    Object.assign(mem, setFields);
+  }
+}
+
+/**
+ * Immediately persists broadcast txHash (direct payout) or sourceTxHash (swap fallback funding)
+ * right after RPC acceptance, before awaiting confirmation — preventing double-spend on crash/timeout.
+ */
+export async function recordPayoutBroadcast(
+  payoutId: string,
+  fields:
+    | { kind: "DIRECT"; txHash: string }
+    | { kind: "SWAP_SOURCE"; sourceTxHash: string }
+): Promise<void> {
+  const now = Date.now();
+  const setFields =
+    fields.kind === "DIRECT"
+      ? { autoPayoutMode: "DIRECT" as const, txHash: fields.txHash, broadcastAt: now }
+      : {
+          autoPayoutMode: "CROSS_ASSET_SWAP" as const,
+          sourceTxHash: fields.sourceTxHash,
+          sourceBroadcastAt: now,
+        };
+
+  const db = await getMongoDb();
+  if (db) {
+    await db
+      .collection("partner_payout_requests")
+      .updateOne({ id: payoutId, status: "PROCESSING" }, { $set: setFields });
+  }
+  const mem = memoryPayouts.get(payoutId);
+  if (mem && mem.status === "PROCESSING") {
+    Object.assign(mem, setFields);
+  }
+}
+
+/**
+ * Releases a PROCESSING ticket back to PENDING for manual admin review ONLY if
+ * NO transaction has ever been broadcast (strict point-of-no-return guard).
+ */
+export async function releaseProcessingPayoutToPending(
+  payoutId: string,
+  note: string
+): Promise<boolean> {
+  const cleanNote = (note || "Queued for manual review.").slice(0, 280);
+  const db = await getMongoDb();
+  if (db) {
+    const res = await db.collection("partner_payout_requests").updateOne(
+      {
+        id: payoutId,
+        status: "PROCESSING",
+        txHash: { $exists: false },
+        sourceTxHash: { $exists: false },
+      },
+      {
+        $set: {
+          status: "PENDING",
+          autoPayoutNote: cleanNote,
+        },
+        $unset: {
+          swapDepositAddress: "",
+          swapExpiresAt: "",
+          sourceAssetKey: "",
+          sourceAmountAtomic: "",
+        },
+      }
+    );
+    if (res.matchedCount > 0) {
+      const mem = memoryPayouts.get(payoutId);
+      if (mem) {
+        mem.status = "PENDING";
+        mem.autoPayoutNote = cleanNote;
+      }
+      return true;
+    }
+    return false;
+  }
+
+  const mem = memoryPayouts.get(payoutId);
+  if (!mem || mem.status !== "PROCESSING" || mem.txHash || mem.sourceTxHash) {
+    return false;
+  }
+  mem.status = "PENDING";
+  mem.autoPayoutNote = cleanNote;
+  delete mem.swapDepositAddress;
+  delete mem.swapExpiresAt;
+  delete mem.sourceAssetKey;
+  delete mem.sourceAmountAtomic;
+  return true;
+}
+
+/**
+ * Lists PROCESSING auto-payout tickets (with broadcast txHash/sourceTxHash) for crash-safe reconciliation.
+ */
+export async function listProcessingAutoPayouts(): Promise<PartnerPayoutRequest[]> {
+  try {
+    const db = await getMongoDb();
+    if (db) {
+      return (await db
+        .collection<PartnerPayoutRequest>("partner_payout_requests")
+        .find({ status: "PROCESSING", autoPayout: true } as any)
+        .sort({ createdAt: 1 })
+        .limit(20)
+        .toArray()) as PartnerPayoutRequest[];
+    }
+  } catch (err) {
+    console.warn("[PartnerBalanceStore] listProcessingAutoPayouts warning:", err);
+  }
+  return Array.from(memoryPayouts.values())
+    .filter((p) => p.status === "PROCESSING" && p.autoPayout)
+    .sort((a, b) => a.createdAt - b.createdAt);
 }

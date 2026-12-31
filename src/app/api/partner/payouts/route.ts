@@ -6,6 +6,7 @@ import {
   SUPPORTED_PAYOUT_OPTIONS,
   MIN_PAYOUT_AMOUNT_USD,
 } from "@/lib/server/partnerBalanceStore";
+import { tryAutoExecutePartnerPayout } from "@/lib/server/partnerAutoPayout";
 import { enforceRateLimit } from "@/lib/server/rateLimit";
 
 export const dynamic = "force-dynamic";
@@ -47,26 +48,44 @@ export async function POST(req: Request) {
 
   try {
     const body = await req.json().catch(() => ({}));
-    const { amountUsd, payoutOption, destinationAddress } = body;
+    const { payoutOption, destinationAddress } = body;
 
-    if (!amountUsd || !payoutOption || !destinationAddress) {
+    if (!payoutOption || !destinationAddress) {
       return NextResponse.json(
-        { success: false, error: "Missing required fields: amountUsd, payoutOption, destinationAddress" },
+        { success: false, error: "Missing required fields: payoutOption, destinationAddress" },
         { status: 400 }
       );
     }
 
+    // Full-balance withdrawal only — ignores any client-supplied partial amount
     const ticket = await requestPartnerPayout({
       userId: auth.userId,
       partnerWalletAddress: auth.walletAddress,
-      amountUsd: Number(amountUsd),
       payoutOption,
       destinationAddress: String(destinationAddress).trim(),
     });
 
+    let finalTicket = ticket;
+    let autoProcessed = false;
+    let mode: "DIRECT" | "CROSS_ASSET_SWAP" | "MANUAL" = "MANUAL";
+    let message = "Withdrawal request submitted for manual review.";
+
+    try {
+      const autoRes = await tryAutoExecutePartnerPayout(ticket);
+      finalTicket = autoRes.ticket;
+      autoProcessed = autoRes.processed;
+      mode = autoRes.mode;
+      message = autoRes.message;
+    } catch (autoErr: any) {
+      console.warn("[PartnerPayouts] Auto-payout non-fatal fallback:", autoErr?.message || autoErr);
+    }
+
     return NextResponse.json({
       success: true,
-      ticket,
+      ticket: finalTicket,
+      autoProcessed,
+      mode,
+      message,
     });
   } catch (err: any) {
     console.error("[PartnerPayouts] POST Error:", err);
