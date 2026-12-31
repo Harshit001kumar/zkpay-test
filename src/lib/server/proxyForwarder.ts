@@ -1022,7 +1022,7 @@ async function checkEvmDeposit(order: ProxySwapOrder): Promise<ProxySwapOrder> {
 
       if (order.zkpayFeeBps !== undefined) {
         const zkpayPercentWei = (balanceWei * BigInt(order.zkpayFeeBps)) / 10000n;
-        fixedFeeWei = twoCentsWei > 0n && zkpayPercentWei < twoCentsWei ? twoCentsWei : 0n;
+        fixedFeeWei = twoCentsWei > 0n ? twoCentsWei : 0n;
         zkpayFeeWei = zkpayPercentWei + fixedFeeWei;
         if ((order.partnerFeeBps ?? 0) > 0) {
           partnerFeeWei = (balanceWei * BigInt(order.partnerFeeBps!)) / 10000n;
@@ -1389,7 +1389,7 @@ async function checkEvmDeposit(order: ProxySwapOrder): Promise<ProxySwapOrder> {
 
     if (order.zkpayFeeBps !== undefined) {
       const zkpayPercentUnits = (tokenBalance * BigInt(order.zkpayFeeBps)) / 10000n;
-      fixedFeeUnits = isStable && zkpayPercentUnits < twoCentsUnits ? twoCentsUnits : 0n;
+      fixedFeeUnits = isStable ? twoCentsUnits : 0n;
       zkpayFeeUnits = zkpayPercentUnits + fixedFeeUnits;
       if ((order.partnerFeeBps ?? 0) > 0) {
         partnerFeeUnits = (tokenBalance * BigInt(order.partnerFeeBps!)) / 10000n;
@@ -2104,8 +2104,7 @@ async function checkSolanaDeposit(order: ProxySwapOrder): Promise<ProxySwapOrder
 
     if (order.zkpayFeeBps !== undefined) {
       const zkpayPercentLamports = (lamports * BigInt(order.zkpayFeeBps)) / 10000n;
-      fixedFeeLamports =
-        twoCentsLamports > 0n && zkpayPercentLamports < twoCentsLamports ? twoCentsLamports : 0n;
+      fixedFeeLamports = twoCentsLamports > 0n ? twoCentsLamports : 0n;
       zkpayFeeLamports = zkpayPercentLamports + fixedFeeLamports;
       if ((order.partnerFeeBps ?? 0) > 0) {
         partnerFeeLamports = (lamports * BigInt(order.partnerFeeBps!)) / 10000n;
@@ -2365,7 +2364,7 @@ async function checkLtcDeposit(order: ProxySwapOrder): Promise<ProxySwapOrder> {
 
     if (order.zkpayFeeBps !== undefined) {
       const zkpayPercentSats = (confirmedBalanceSatoshis * BigInt(order.zkpayFeeBps)) / 10000n;
-      fixedFeeSats = twoCentsSats > 0n && zkpayPercentSats < twoCentsSats ? twoCentsSats : 0n;
+      fixedFeeSats = twoCentsSats > 0n ? twoCentsSats : 0n;
       zkpayFeeSats = zkpayPercentSats + fixedFeeSats;
       if ((order.partnerFeeBps ?? 0) > 0) {
         partnerFeeSats = (confirmedBalanceSatoshis * BigInt(order.partnerFeeBps!)) / 10000n;
@@ -3373,7 +3372,7 @@ export async function recoverProxyDeposit(
       } catch {}
       if (order.zkpayFeeBps !== undefined) {
         const zkpayPercentUnits = (tokenBalance * BigInt(order.zkpayFeeBps)) / 10000n;
-        fixedFeeUnits = isStable && zkpayPercentUnits < twoCentsUnits ? twoCentsUnits : 0n;
+        fixedFeeUnits = isStable ? twoCentsUnits : 0n;
         zkpayFeeUnits = zkpayPercentUnits + fixedFeeUnits;
         if ((order.partnerFeeBps ?? 0) > 0) {
           partnerFeeUnits = (tokenBalance * BigInt(order.partnerFeeBps!)) / 10000n;

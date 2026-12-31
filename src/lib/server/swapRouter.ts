@@ -159,7 +159,7 @@ export function computeUpfrontFees(
   const twoCentsUnits = meta
     ? computeTwoCentsAtomic(meta.symbol, meta.decimals, originPriceUsd)
     : 0n;
-  const fixedFee = twoCentsUnits > 0n && zkpayPercentFee < twoCentsUnits ? twoCentsUnits : 0n;
+  const fixedFee = twoCentsUnits > 0n ? twoCentsUnits : 0n;
   const zkpayFee = zkpayPercentFee + fixedFee;
   const totalFee = zkpayFee + partnerFee;
 

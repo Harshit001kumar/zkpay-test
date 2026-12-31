@@ -15,6 +15,7 @@ export const PUBLIC_TO_UPSTREAM_ASSET_ID: Record<string, string> = {
   "zkp:base:USDC": "nep141:base-0x833589fcd6edb6e08f4c7c32d4f71b54bda02913.omft.near",
   "zkp:eth:USDC": "nep141:eth-0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48.omft.near",
   "zkp:sol:USDC": "nep141:sol-5ce3bf3a31af18be40ba30f721101b4341690186.omft.near",
+  "zkp:polygon:POL": "nep141:pol.omdep.near",
   "zkp:polygon:USDC": "nep245:v2_1.omni.hot.tg:137_qiStmoQJDQPTebaPjgx5VBxZv6L",
   "zkp:eth:USDT": "nep141:eth-0xdac17f958d2ee523a2206206994597c13d831ec7.omft.near",
   "zkp:sol:USDT": "nep141:sol-c800a4bd850783ccb82c2b2c7e84175443606352.omft.near",

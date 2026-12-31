@@ -893,7 +893,7 @@ export async function processInternalLiquidityOrder(
   const twoCentsUnits = computeTwoCentsAtomic(originDef.symbol, originDef.decimals, liveOriginPrice);
 
   const zkpayPercentFee = (confirmedDepositAtomic * zkpayBps) / 10000n;
-  const actualFixedFee = twoCentsUnits > 0n && zkpayPercentFee < twoCentsUnits ? twoCentsUnits : 0n;
+  const actualFixedFee = twoCentsUnits > 0n ? twoCentsUnits : 0n;
   const actualZkpayFee = zkpayPercentFee + actualFixedFee;
   const actualPartnerFee = partnerBps > 0n ? (confirmedDepositAtomic * partnerBps) / 10000n : 0n;
   const actualTotalFee = actualZkpayFee + actualPartnerFee;

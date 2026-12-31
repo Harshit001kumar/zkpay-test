@@ -73,6 +73,7 @@ export const SWAP_ALLOWED_TOKENS = [
   { symbol: "USDT", name: "Tether (TRC20)", assetId: "zkp:tron:USDT", blockchain: "tron", decimals: 6 },
   { symbol: "USDT", name: "Tether (Polygon)", assetId: "zkp:polygon:USDT", blockchain: "polygon", decimals: 6 },
   // ── Other majors ──
+  { symbol: "POL", name: "Polygon (POL)", assetId: "zkp:polygon:POL", blockchain: "polygon", decimals: 18 },
   { symbol: "BNB", name: "BNB (BSC)", assetId: "zkp:bsc:BNB", blockchain: "bsc", decimals: 18 },
   { symbol: "TRX", name: "Tron", assetId: "zkp:tron:TRX", blockchain: "tron", decimals: 6 },
   { symbol: "LTC", name: "Litecoin", assetId: "zkp:ltc:LTC", blockchain: "ltc", decimals: 8 },
