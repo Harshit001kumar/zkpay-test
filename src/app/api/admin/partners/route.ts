@@ -257,16 +257,16 @@ export async function GET(req: Request) {
       const [ordersDocs, balDocs, credDocs] = await Promise.all([
         db
           .collection<ProxySwapOrder>("proxy_swap_orders")
-          .find({})
+          .find({}, { projection: { encryptedPrivateKey: 0 } })
           .sort({ createdAt: -1 })
-          .limit(500)
+          .limit(5000)
           .toArray(),
         db.collection<PartnerBalanceRecord>("partner_balances").find({}).toArray(),
         db
           .collection<PartnerFeeCreditRecord>("partner_fee_credits")
           .find({})
           .sort({ settledAt: -1 })
-          .limit(500)
+          .limit(5000)
           .toArray(),
       ]);
       allOrders = ordersDocs as ProxySwapOrder[];
@@ -578,13 +578,8 @@ export async function GET(req: Request) {
       }
     }
 
-    const partnersList = Array.from(partnerMap.values()).map((p) => {
-      // Ensure partnerShareEarnedUsd reflects at least the ledger balance totalEarnedUsd
-      if (p.balance.totalEarnedUsd > p.fees.partnerShareEarnedUsd) {
-        p.fees.partnerShareEarnedUsd = p.balance.totalEarnedUsd;
-      }
-      return p;
-    });
+    // Keep partnerShareEarnedUsd & zkpayProfitFromPartnerUsd strictly derived from the exact same settled orders
+    const partnersList = Array.from(partnerMap.values());
 
     // Sort partners by total swaps & gross fees generated descending
     partnersList.sort(
